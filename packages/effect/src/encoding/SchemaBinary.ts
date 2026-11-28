@@ -197,7 +197,7 @@ export function toCodecDirect<S extends Schema.Constraint>(schema: S, options?: 
     return codec
   }
   const codec = assembleCodec<S>(
-    valueInput(Schema.toType(target), true),
+    Schema.make(valueInput(SchemaAST.toType(target.ast), true)),
     layout,
     compileMode(layout, options?.fingerprint),
     undefined
@@ -5420,25 +5420,31 @@ function withTrustedDecode(
   trusted: Trusted,
   recursive: boolean
 ): Schema.Constraint {
-  const type = Schema.toType(target)
+  const type = SchemaAST.toType(target.ast)
   // The parameter's type side validates values. Its encoded side admits writer
   // inputs. flip selects the writer side, while toType keeps value validation.
   // Recursive values need validation in both directions for the cycle check.
-  const validation = recursive ? type : Schema.decodeTo(valueInput(type, false))(valueInput(type, true))
-  return Schema.declareConstructor<unknown>()(
-    [validation],
-    ([side]) => {
-      const resolve = CompilerRegistry.resolve(side.ast).resolve ?? CompilerRegistry.resolve
-      let parse: SchemaParser.Parser
-      return (input, _ast, options) => {
-        if (takeTrusted(trusted, input)) return InternalParserProtocol.sameExit
-        // Resolve the projection with its parameter's compiler configuration.
-        // The internal parser preserves the shared unchanged-input exit.
-        parse ??= resolve(SchemaAST.toType(side.ast)).parser
-        return parse(input, options) as Effect.Effect<unknown, SchemaIssue.Issue>
-      }
-    },
-    { expected: "binary value" }
+  const validation = recursive ? type : SchemaAST.decodeTo(
+    valueInput(type, true),
+    valueInput(type, false),
+    SchemaTransformation.passthrough()
+  )
+  return Schema.make(
+    new SchemaAST.Declaration(
+      [validation],
+      ([side]) => {
+        const resolve = CompilerRegistry.resolve(side).resolve ?? CompilerRegistry.resolve
+        let parse: SchemaParser.Parser
+        return (input, _ast, options) => {
+          if (takeTrusted(trusted, input)) return InternalParserProtocol.sameExit
+          // Resolve the projection with its parameter's compiler configuration.
+          // The internal parser preserves the shared unchanged-input exit.
+          parse ??= resolve(SchemaAST.toType(side)).parser
+          return parse(input, options) as Effect.Effect<unknown, SchemaIssue.Issue>
+        }
+      },
+      { expected: "binary value" }
+    )
   )
 }
 
@@ -5469,14 +5475,14 @@ function withExitSuccessDecode(target: Schema.Constraint, trusted: Trusted): Sch
 // the direction codec to that schema would make AOT compile its body twice.
 // The binary writer validates its input but drops excess properties, so writer
 // inputs still need the schema pass when the caller asks to report them.
-function valueInput(type: Schema.ConstraintDecoder<unknown>, writer: boolean): Schema.Constraint {
-  return Schema.declareConstructor<unknown>()(
+function valueInput(type: SchemaAST.AST, writer: boolean): SchemaAST.Declaration {
+  return new SchemaAST.Declaration(
     [type],
     ([type]) => {
       let parse: SchemaParser.Parser
       return (input, _ast, options) => {
         if (writer && options.onExcessProperty !== "error") return InternalParserProtocol.sameExit
-        parse ??= CompilerRegistry.resolve(type.ast).parser
+        parse ??= CompilerRegistry.resolve(type).parser
         return parse(input, options) as Effect.Effect<unknown, SchemaIssue.Issue>
       }
     },
