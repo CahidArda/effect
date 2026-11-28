@@ -755,11 +755,6 @@ export interface Declaration extends ASTNode {
   readonly typeParameters: ReadonlyArray<AST>
   readonly run: DeclarationRun
   readonly encodingChecks: Checks | undefined
-  /**
-   * Parser factory {@link flip} swaps in, so a declaration can behave
-   * differently when encoding. `undefined` reuses `run`.
-   */
-  readonly encodingRun: DeclarationRun | undefined
   /** @internal */
 
   getParser(): SchemaParser.Parser
@@ -788,18 +783,12 @@ export const Declaration: new(
   checks?: Checks,
   encoding?: Encoding,
   context?: Context,
-  encodingChecks?: Checks,
-  encodingRun?: DeclarationRun
+  encodingChecks?: Checks
 ) => Declaration = class extends ASTNodeImpl {
   readonly _tag = "Declaration"
   readonly typeParameters: ReadonlyArray<AST>
   readonly run: DeclarationRun
   readonly encodingChecks: Checks | undefined
-  /**
-   * Parser factory {@link flip} swaps in, so a declaration can behave
-   * differently when encoding. `undefined` reuses `run`.
-   */
-  readonly encodingRun: DeclarationRun | undefined
 
   constructor(
     typeParameters: ReadonlyArray<AST>,
@@ -808,14 +797,12 @@ export const Declaration: new(
     checks?: Checks,
     encoding?: Encoding,
     context?: Context,
-    encodingChecks?: Checks,
-    encodingRun?: DeclarationRun
+    encodingChecks?: Checks
   ) {
     super(annotations, checks, encoding, context)
     this.typeParameters = typeParameters
     this.run = run
     this.encodingChecks = encodingChecks
-    this.encodingRun = encodingRun
   }
   /** @internal */
   getParser(): SchemaParser.Parser {
@@ -838,12 +825,7 @@ export const Declaration: new(
   }
   /** @internal */
   flip(recur: (ast: AST) => AST): Declaration {
-    const out = flipChecks(this.recur(recur))
-    return this.run === this.encodingRun ? out : copy(out, {
-      run: this.encodingRun ?? this.run,
-      encodingRun: this.run,
-      encoding: undefined
-    })
+    return flipChecks(this.recur(recur))
   }
   /** @internal */
   getExpected(): string {
@@ -3114,9 +3096,8 @@ export const Objects: new(
       })
     }
 
-    if (indexCount) return makeFallback()
-
     let fallback: SchemaParser.Parser | undefined
+    if (indexCount) return (input, options) => (fallback ??= makeFallback())(input, options)
 
     // Resumes at the property whose parser suspended, without replaying the
     // properties already parsed.
@@ -4723,15 +4704,10 @@ function projectChecks(ast: AST, checks: Checks): Checks | undefined {
   if (structural) return extractStructuralChecks(checks)
 }
 
-function hasDirectionalParser(ast: AST): boolean {
-  return isDeclaration(ast) && ast.encodingRun !== undefined && ast.encodingRun !== ast.run
-}
-
 function canReuse(root: AST, edge: Suspend["thunk"]): boolean {
   function same(ast: AST): boolean {
     if (isSuspend(ast)) return ast.thunk === edge
-    return !hasDirectionalParser(ast) &&
-      !("encodingChecks" in ast && ast.checks && projectChecks(ast, ast.checks) !== ast.checks)
+    return !("encodingChecks" in ast && ast.checks && projectChecks(ast, ast.checks) !== ast.checks)
   }
   return everyNode(root, same)
 }
@@ -4816,8 +4792,7 @@ function projectType<A extends AST>(ast: A): A {
       checks: combineChecks(projectChecks(ast, type.encodingChecks), type.checks)
     })
   }
-  // A flipped declaration and its encoded projection need distinct reverse parsers.
-  return type === ast && hasDirectionalParser(type) && flippedFrom.has(ast) ? copy(type, {}) : type
+  return type
 }
 
 /**
@@ -4912,7 +4887,7 @@ function reverseBody(body: AST, edge: Suspend["thunk"]): AST {
   const existing = reversed.get(body)
   if (existing) return existing
   // A projected body can close its own cycle if all suspended edges lead back here
-  // and reversing it preserves the checks and declaration callbacks.
+  // and reversing it preserves its checks.
   if (canReuse(body, edge)) {
     reversed.set(body, body)
     return body

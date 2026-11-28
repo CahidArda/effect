@@ -1,5 +1,7 @@
 import { assert, describe, it } from "@effect/vitest"
 import { Schema, SchemaAST, SchemaParser } from "effect"
+import * as SchemaBinary from "effect/encoding/SchemaBinary"
+import * as Codegen from "effect/internal/schema/codegen"
 import * as CompilerRegistry from "effect/internal/schema/compilerRegistry"
 import * as SchemaAOTCompiler from "effect/schema/SchemaAOTCompiler"
 import * as SchemaTransformation from "effect/SchemaTransformation"
@@ -7,6 +9,7 @@ import { execFileSync } from "node:child_process"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
+import { vi } from "vitest"
 import { roots, schemas, suspendEvaluations } from "./fixtures/aot.ts"
 
 describe("SchemaAOTCompiler", { concurrent: false }, () => {
@@ -184,6 +187,60 @@ describe("SchemaAOTCompiler", { concurrent: false }, () => {
     )
     const source = SchemaAOTCompiler.compile([{ ast: schema.ast, operations: ["decode"] }])
     assert.strictEqual(source.match(/function d\d+\(ast,resolve,operation\)/g)?.length, 2)
+  })
+
+  it("compiles a binary codec's value schema once and uses it for validation", async () => {
+    const Person = Schema.Struct({ age: Schema.Number })
+    const codec = SchemaBinary.toCodec(Person)
+    const projected = Schema.toType(codec)
+    const asts = [codec.ast, Schema.flip(codec).ast, projected.ast, Schema.flip(projected).ast]
+    const targets = asts.map((ast) => ({ ast, operations: ["decode"] as const }))
+    const generate = vi.spyOn(Codegen, "generate")
+    let source: string
+    try {
+      // Check each direction independently, as well as installation together.
+      for (const selection of [...targets.map((target) => [target]), targets]) {
+        generate.mockClear()
+        source = SchemaAOTCompiler.compile(selection)
+        const values = generate.mock.calls.filter(([ast]) => ast._tag === "Objects")
+        assert.deepStrictEqual(values.map(([ast]) => ast), [Person.ast])
+      }
+    } finally {
+      generate.mockRestore()
+    }
+
+    const directory = mkdtempSync(fileURLToPath(new URL("../../.schema-aot-binary-test-", import.meta.url)))
+    try {
+      const file = join(directory, "decode.mjs")
+      writeFileSync(file, source!)
+      const generated = await import(pathToFileURL(file).href)
+      generated.install(asts)
+
+      const valueEntry = CompilerRegistry.resolve(Person.ast)
+      assert.isDefined(valueEntry.compiled)
+      const encode = Schema.encodeUnknownSync(codec)
+      const bytes = encode({ age: 42 })
+      const person: { age: unknown } = Schema.decodeUnknownSync(codec)(bytes)
+      assert.deepStrictEqual(person, { age: 42 })
+      assert.isFalse(Object.hasOwn(valueEntry, "decodeEffect"))
+
+      const strict = Schema.encodeUnknownSync(codec, { onExcessProperty: "error" })
+      assert.deepStrictEqual(strict({ age: 42 }), bytes)
+      assert.isTrue(Object.hasOwn(valueEntry, "decodeEffect"))
+      assert.throws(() => strict({ age: 42, extra: true }), Schema.SchemaError)
+
+      const is = Schema.is(codec)
+      assert.isTrue(is(person))
+      person.age = "wrong"
+      assert.isFalse(is(person))
+
+      for (const parse of [Schema.encodeUnknownSync(projected), Schema.decodeUnknownSync(projected)]) {
+        assert.deepStrictEqual(parse({ age: 42, extra: true }), { age: 42 })
+        assert.throws(() => parse({ age: "wrong" }), Schema.SchemaError)
+      }
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
   })
 
   it("preserves required, optional, and __proto__ property presence checks", () => {

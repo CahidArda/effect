@@ -26,6 +26,7 @@ import { dual, memoize } from "../Function.ts"
 import * as HashMap from "../HashMap.ts"
 import * as HashSet from "../HashSet.ts"
 import { assignProperty } from "../internal/record.ts"
+import * as CompilerRegistry from "../internal/schema/compilerRegistry.ts"
 import * as InternalParserProtocol from "../internal/schema/parser.ts"
 import { getStackTraceLimit, setStackTraceLimit } from "../internal/stackTraceLimit.ts"
 import * as Utf8 from "../internal/utf8.ts"
@@ -135,7 +136,7 @@ export function toCodec<S extends Schema.Constraint>(schema: S, options?: Option
   const mode = compileMode(layout, options?.fingerprint)
   const trusted: Trusted | undefined = exact ? { value: undefined } : undefined
   const codec = assembleCodec<S>(
-    trusted === undefined ? target : withTrustedDecode(target, trusted, !recursive),
+    trusted === undefined ? target : withTrustedDecode(target, trusted, recursive),
     layout,
     mode,
     trusted
@@ -156,7 +157,7 @@ export function toCodecStrict<S extends Schema.Constraint>(schema: S): toCodec<S
   const { exact, layout, recursive, target } = compileTarget(schema)
   const trusted: Trusted | undefined = exact ? { value: undefined } : undefined
   const codec = assembleCodec<S>(
-    trusted === undefined ? target : withTrustedDecode(target, trusted, !recursive),
+    trusted === undefined ? target : withTrustedDecode(target, trusted, recursive),
     layout,
     strictMode,
     trusted
@@ -196,7 +197,7 @@ export function toCodecDirect<S extends Schema.Constraint>(schema: S, options?: 
     return codec
   }
   const codec = assembleCodec<S>(
-    passThrough(target),
+    valueInput(Schema.toType(target), true),
     layout,
     compileMode(layout, options?.fingerprint),
     undefined
@@ -5414,64 +5415,31 @@ function takeTrusted(trusted: Trusted, input: unknown): boolean {
   return true
 }
 
-// A target that bypasses the schema pass when `accept` takes the input, and
-// otherwise runs the target's type schema. The two directions get their own
-// predicate: `flip` swaps the declaration's encoding run in when encoding, the
-// way it already swaps `encodingChecks`.
-function bypassPass(
-  target: Schema.Constraint,
-  decodeAccept: (input: unknown, options: SchemaAST.ParseOptions) => boolean,
-  encodeAccept: (input: unknown, options: SchemaAST.ParseOptions) => boolean
-): Schema.Constraint {
-  const type = Schema.make(SchemaAST.toType(target.ast))
-  const parse = SchemaParser.decodeUnknownEffect(type as Schema.ConstraintDecoder<unknown>)
-  // A bypassed input comes back unchanged, which the shared "same value" exit
-  // says without allocating one per call.
-  const run = (
-    accept: (input: unknown, options: SchemaAST.ParseOptions) => boolean
-  ): SchemaAST.Declaration["run"] =>
-  () =>
-  (input, _ast, options) => accept(input, options) ? InternalParserProtocol.sameExit : parse(input, options)
-  return Schema.make(
-    new SchemaAST.Declaration(
-      [type.ast],
-      run(decodeAccept),
-      { identifier: "binary value" },
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      run(encodeAccept)
-    )
-  )
-}
-
-// The binary layer drops unknown keys instead of reporting them, so only
-// `onExcessProperty: "error"` needs the schema pass to see the input.
-function reportsExcess(_input: unknown, options: SchemaAST.ParseOptions): boolean {
-  return options.onExcessProperty !== "error"
-}
-
-// The binary layer already validates an exact schema in both directions, so the
-// schema pass around it repeats that work. Encoding skips it outright. Decoding
-// only lets values the binary layer just produced through, so every other
-// input, `Schema.is` included, still runs the real check.
 function withTrustedDecode(
   target: Schema.Constraint,
   trusted: Trusted,
-  bypassEncode: boolean
+  recursive: boolean
 ): Schema.Constraint {
-  return bypassPass(
-    target,
-    (input) => takeTrusted(trusted, input),
-    // A recursive schema keeps the pass on encode: decoding cannot build a
-    // cycle, but a caller can hand one in, and the cycle walk lives there.
-    bypassEncode ? reportsExcess : constFalse
+  const type = Schema.toType(target)
+  // The parameter's type side validates values. Its encoded side admits writer
+  // inputs. flip selects the writer side, while toType keeps value validation.
+  // Recursive values need validation in both directions for the cycle check.
+  const validation = recursive ? type : Schema.decodeTo(valueInput(type, false))(valueInput(type, true))
+  return Schema.declareConstructor<unknown>()(
+    [validation],
+    ([side]) => {
+      const resolve = CompilerRegistry.resolve(side.ast).resolve ?? CompilerRegistry.resolve
+      let parse: SchemaParser.Parser
+      return (input, _ast, options) => {
+        if (takeTrusted(trusted, input)) return InternalParserProtocol.sameExit
+        // Resolve the projection with its parameter's compiler configuration.
+        // The internal parser preserves the shared unchanged-input exit.
+        parse ??= resolve(SchemaAST.toType(side.ast)).parser
+        return parse(input, options) as Effect.Effect<unknown, SchemaIssue.Issue>
+      }
+    },
+    { expected: "binary value" }
   )
-}
-
-function constFalse(): boolean {
-  return false
 }
 
 // Success exits with an exact success schema are fully validated by the binary
@@ -5493,15 +5461,27 @@ function withExitSuccessDecode(target: Schema.Constraint, trusted: Trusted): Sch
           ? Effect.succeed(input)
           : parse(input, options)
     },
-    { identifier: "binary exit value" }
+    { expected: "binary exit value" }
   )
 }
 
-// An exact schema is fully validated by the binary layer in both directions, so
-// this target adds nothing, except under `onExcessProperty: "error"`. It is not
-// a sound `Schema.is` guard, which is why only {@link toCodecDirect} uses it.
-function passThrough(target: Schema.Constraint): Schema.Constraint {
-  return bypassPass(target, reportsExcess, reportsExcess)
+// Both directions share the original value schema as a dependency. Attaching
+// the direction codec to that schema would make AOT compile its body twice.
+// The binary writer validates its input but drops excess properties, so writer
+// inputs still need the schema pass when the caller asks to report them.
+function valueInput(type: Schema.ConstraintDecoder<unknown>, writer: boolean): Schema.Constraint {
+  return Schema.declareConstructor<unknown>()(
+    [type],
+    ([type]) => {
+      let parse: SchemaParser.Parser
+      return (input, _ast, options) => {
+        if (writer && options.onExcessProperty !== "error") return InternalParserProtocol.sameExit
+        parse ??= CompilerRegistry.resolve(type.ast).parser
+        return parse(input, options) as Effect.Effect<unknown, SchemaIssue.Issue>
+      }
+    },
+    { expected: "binary value" }
+  )
 }
 
 // Skip the cycle walk once for structurally decoded values.
@@ -5518,7 +5498,7 @@ function withCycleGuard(target: Schema.Constraint): Schema.Constraint {
         ? Effect.fail(new SchemaIssue.InvalidType(ast, input, options))
         : SchemaParser.decodeUnknownEffect(type)(input, options)
     },
-    { identifier: "acyclic value" }
+    { expected: "acyclic value" }
   )
   return Schema.decodeTo(
     guard,

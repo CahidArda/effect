@@ -18,12 +18,14 @@ import {
   Redacted,
   Result,
   Schema,
+  SchemaAST,
   SchemaIssue,
   SchemaParser,
   SchemaTransformation,
   Stream
 } from "effect"
 import * as SchemaBinary from "effect/encoding/SchemaBinary"
+import * as InternalParser from "effect/internal/schema/parser"
 
 const encode = <A, I>(schema: Schema.Codec<A, I>, value: A): Uint8Array<ArrayBuffer> =>
   Schema.encodeUnknownSync(SchemaBinary.toCodec(schema))(value)
@@ -3033,9 +3035,7 @@ describe("SchemaBinary", () => {
   })
 
   describe("schemas the binary layer validates on its own", () => {
-    // `dictionary: true` is refused for anything the binary layer does not
-    // fully validate, so it doubles as an assertion that the schema pass
-    // around the codec is redundant and gets skipped.
+    // Dictionary mode is available only for schemas the binary layer can fully validate.
     const validatesItself = (schema: Schema.Codec<any, any>): boolean => {
       try {
         SchemaBinary.encoder(schema, { dictionary: true })
@@ -3045,6 +3045,47 @@ describe("SchemaBinary", () => {
         throw error
       }
     }
+
+    it("passes an unchanged value to the binary writer using the shared success result", () => {
+      const codec = SchemaBinary.toCodec(Schema.Struct({ age: Schema.Number }))
+      const input = SchemaAST.getLastEncoding(Schema.flip(codec).ast)
+      assert(SchemaAST.isDeclaration(input))
+      const parse = input.getParser()
+
+      assert.strictEqual(parse({ age: 42 }, SchemaAST.defaultParseOptions), InternalParser.sameExit)
+      assert.strictEqual(parse({ age: 43 }, SchemaAST.defaultParseOptions), InternalParser.sameExit)
+    })
+
+    it("preserves the value representation without introducing named helper references", () => {
+      const Person = Schema.Struct({ age: Schema.Number })
+      for (const schema of [Person, Person.annotate({ identifier: "Person" })]) {
+        const value = Schema.toRepresentation(schema)
+        const input = {
+          _tag: "Declaration",
+          annotations: { expected: "binary value" },
+          typeParameters: [value.representation],
+          checks: []
+        } as const
+        assert.deepStrictEqual(Schema.toRepresentation(Schema.flip(SchemaBinary.toCodecDirect(schema))), {
+          representation: input,
+          references: value.references
+        })
+        assert.deepStrictEqual(Schema.toRepresentation(Schema.flip(SchemaBinary.toCodec(schema))), {
+          representation: { ...input, typeParameters: [input] },
+          references: value.references
+        })
+      }
+    })
+
+    it("rechecks a previously decoded object with Schema.is after mutation", () => {
+      const codec = SchemaBinary.toCodec(Schema.Struct({ age: Schema.Number }))
+      const bytes = Schema.encodeUnknownSync(codec)({ age: 42 })
+      const person: { age: unknown } = Schema.decodeUnknownSync(codec)(bytes)
+
+      person.age = "invalid"
+      assert.isFalse(Schema.is(codec)(person))
+      assert.isFalse(Schema.is(Schema.toEncoded(Schema.flip(codec)))(person))
+    })
 
     it("covers never, which an inferred schema reaches through an empty array", () => {
       assert.isTrue(validatesItself(Schema.Never))
