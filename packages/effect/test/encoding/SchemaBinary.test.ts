@@ -1798,6 +1798,20 @@ describe("SchemaBinary", () => {
       })
     })
 
+    it("detects cycles in deep paths while allowing shared descendants after unwinding", () => {
+      interface Node {
+        readonly children: ReadonlyArray<Node>
+      }
+      const Node: Schema.Codec<Node> = Schema.suspend(() => Schema.Struct({ children: Schema.Array(Node) }))
+      const leaf: { children: Array<Node> } = { children: [] }
+      let chain: Node = leaf
+      for (let i = 0; i < 64; i++) chain = { children: [chain] }
+      const value: Node = { children: [chain, chain, leaf] }
+      assert.deepStrictEqual(roundtrip(Node, value), value)
+      leaf.children.push(value)
+      assert.match(schemaError(() => encode(Node, value)).message, /acyclic value/)
+    })
+
     it("rejects non-serializable JSON values without calling them cycles", () => {
       for (const value of [undefined, 1n, Symbol.for("json"), () => 1]) {
         const error = schemaError(() => encode(Schema.Unknown, value))

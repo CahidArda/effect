@@ -2973,6 +2973,12 @@ export const Objects: new(
       ): Effect.Effect<void, SchemaIssue.Issue, any> => {
         const inputValue = s.input[key]
         const result = index.parserValue(inputValue, s.options)
+        if (InternalParser.isSameExit(result)) {
+          if (inputValue !== InternalParser.missing && (!hasProperties || !expectedKeys.has(key))) {
+            InternalRecord.assignProperty(s.out, key, inputValue)
+          }
+          return Exit.void
+        }
         return effectIsExit(result)
           ? finishIndex(s, key, key, inputValue, result)
           : Effect.flatMap(Effect.exit(result), (exit) => finishIndex(s, key, key, inputValue, exit))

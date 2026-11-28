@@ -3150,13 +3150,36 @@ function encodeFail(expected: string, input: unknown, options: SchemaAST.ParseOp
   throw issueError(new SchemaIssue.InvalidValue({ expected }, input, options))
 }
 
-function isCyclic(value: unknown, stack = new Set<object>()): boolean {
+// Shallow paths avoid the cost of repeatedly adding and deleting set entries.
+// Switch once for deep values to keep ancestor lookup bounded.
+class CyclePath {
+  private readonly ancestors: Array<object> = []
+  private seen: Set<object> | undefined
+
+  push(value: object): boolean {
+    if (this.seen) {
+      if (this.seen.has(value)) return false
+      this.seen.add(value)
+    } else {
+      if (this.ancestors.includes(value)) return false
+      this.ancestors.push(value)
+      if (this.ancestors.length === 32) this.seen = new Set(this.ancestors)
+    }
+    return true
+  }
+
+  pop(value: object): void {
+    if (this.seen) this.seen.delete(value)
+    else this.ancestors.pop()
+  }
+}
+
+function isCyclic(value: unknown, stack = new CyclePath()): boolean {
   if (!Predicate.isObjectOrArray(value)) return false
   const isArray = Array.isArray(value)
   const prototype = Object.getPrototypeOf(value)
   if (isArray || prototype === Object.prototype || prototype === null) {
-    if (stack.has(value)) return true
-    stack.add(value)
+    if (!stack.push(value)) return true
     try {
       if (isArray) {
         for (let i = 0; i < value.length; i++) {
@@ -3168,7 +3191,7 @@ function isCyclic(value: unknown, stack = new Set<object>()): boolean {
         }
       }
     } finally {
-      stack.delete(value)
+      stack.pop(value)
     }
     return false
   }
@@ -3179,8 +3202,7 @@ function isCyclic(value: unknown, stack = new Set<object>()): boolean {
     Duration.isDuration(value) ||
     BigDecimal.isBigDecimal(value)
   ) return false
-  if (stack.has(value)) return true
-  stack.add(value)
+  if (!stack.push(value)) return true
   try {
     if (Option.isOption(value)) {
       return Option.isSome(value) && isCyclic(value.value, stack)
@@ -3229,7 +3251,7 @@ function isCyclic(value: unknown, stack = new Set<object>()): boolean {
       if (isCyclic((value as Record<string, unknown>)[key], stack)) return true
     }
   } finally {
-    stack.delete(value)
+    stack.pop(value)
   }
   return false
 }
