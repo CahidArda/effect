@@ -4,8 +4,7 @@ import assert from "node:assert/strict"
 
 const fixtureCount = 256
 
-// `Schema.Int` keeps the schema pass around the binary layer; `Schema.Number`
-// and the fixed-width schemas skip it, which separates the two effects.
+// Compare integer checks and wire encodings with ordinary codec validation.
 const Int = Schema.Struct({
   version: Schema.Int,
   offset: Schema.Int,

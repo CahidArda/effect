@@ -18,14 +18,12 @@ import {
   Redacted,
   Result,
   Schema,
-  SchemaAST,
   SchemaIssue,
   SchemaParser,
   SchemaTransformation,
   Stream
 } from "effect"
 import * as SchemaBinary from "effect/encoding/SchemaBinary"
-import * as InternalParser from "effect/internal/schema/parser"
 
 const encode = <A, I>(schema: Schema.Codec<A, I>, value: A): Uint8Array<ArrayBuffer> =>
   Schema.encodeUnknownSync(SchemaBinary.toCodec(schema))(value)
@@ -395,7 +393,7 @@ describe("SchemaBinary", () => {
     })
 
     it("fails with a schema error when a large payload's buffer shrinks or detaches during the encode", () => {
-      const encodeMessage = Schema.encodeUnknownSync(SchemaBinary.toCodec(Message))
+      const encodeMessage = SchemaBinary.encoder(Message).encode
       // The getter runs after `data` has been visited.
       const encodeChanging = (change: (buffer: ArrayBuffer) => void) => {
         const buffer = new ArrayBuffer(20_000, { maxByteLength: 20_000 })
@@ -532,7 +530,7 @@ describe("SchemaBinary", () => {
         // a leading Math.PI settles the run on f64 before value is reached
         for (const first of [1, Math.PI]) {
           const error = schemaError(() => Schema.encodeUnknownSync(codec)([first, value, 3] as any))
-          assert.include(error.message, "Expected a number")
+          assert.include(error.message, "Expected number")
           assert.include(error.message, "at [1]")
         }
       }
@@ -2717,17 +2715,6 @@ describe("SchemaBinary", () => {
       const fingerprintCodec = SchemaBinary.toCodec(schema, { fingerprint: true })
       assert.strictEqual(SchemaBinary.toCodec(schema, { fingerprint: true }), fingerprintCodec)
       assert.notStrictEqual(fingerprintCodec, codec)
-
-      const directCodec = SchemaBinary.toCodecDirect(schema)
-      assert.strictEqual(SchemaBinary.toCodecDirect(schema), directCodec)
-      assert.strictEqual(SchemaBinary.toCodecDirect(schema, { fingerprint: false }), directCodec)
-
-      const directFingerprintCodec = SchemaBinary.toCodecDirect(schema, { fingerprint: true })
-      assert.strictEqual(
-        SchemaBinary.toCodecDirect(schema, { fingerprint: true }),
-        directFingerprintCodec
-      )
-      assert.notStrictEqual(directFingerprintCodec, directCodec)
     })
   })
 
@@ -2776,7 +2763,6 @@ describe("SchemaBinary", () => {
           for (const fingerprint of [false, true]) {
             const options = { fingerprint } as const
             const codec = SchemaBinary.toCodec(Generated, options)
-            const direct = SchemaBinary.toCodecDirect(Generated, options)
             const frame = Schema.encodeUnknownSync(codec)(value)
             const optimizedFrame = SchemaBinary.encodeUnknownSync(Generated, options)(value)
             const statefulFrame = SchemaBinary.encoder(Generated, options).encode(value)
@@ -2784,7 +2770,6 @@ describe("SchemaBinary", () => {
             assert.deepStrictEqual(optimizedFrame, frame)
             assert.deepStrictEqual(statefulFrame, frame)
             assert.deepStrictEqual(Schema.decodeUnknownSync(codec)(frame), value)
-            assert.deepStrictEqual(Schema.decodeUnknownSync(direct)(frame), value)
             assert.deepStrictEqual(SchemaBinary.parser(Generated, options).feedSync(frame), [value])
           }
         }),
@@ -2859,22 +2844,22 @@ describe("SchemaBinary", () => {
     })
   })
 
-  describe("direct codec", () => {
+  describe("codec validation", () => {
     const Person = Schema.Struct({ name: Schema.String, age: Schema.Number })
 
-    it("matches toCodec on the wire and round-trips", () => {
-      const direct = SchemaBinary.toCodecDirect(Person)
+    it("matches the direct encoder on the wire and round-trips", () => {
+      const codec = SchemaBinary.toCodec(Person)
       const value = { name: "Ada", age: 36 }
-      const bytes = Schema.encodeUnknownSync(direct)(value)
-      assert.deepStrictEqual(Array.from(bytes), Array.from(encode(Person, value)))
-      assert.deepStrictEqual(Schema.decodeUnknownSync(direct)(bytes), value)
+      const bytes = Schema.encodeUnknownSync(codec)(value)
+      assert.deepStrictEqual(Array.from(bytes), Array.from(SchemaBinary.encoder(Person).encode(value)))
+      assert.deepStrictEqual(Schema.decodeUnknownSync(codec)(bytes), value)
     })
 
-    it("still rejects invalid input, through the binary layer", () => {
-      const direct = SchemaBinary.toCodecDirect(Person)
-      assert.include(schemaError(() => Schema.encodeUnknownSync(direct)({ name: "Ada", age: "old" })).message, "age")
-      assert.include(schemaError(() => Schema.encodeUnknownSync(direct)({ name: "Ada" })).message, "age")
-      assert.include(schemaError(() => Schema.encodeUnknownSync(direct)("Ada")).message, "Expected an object")
+    it("rejects invalid input before writing", () => {
+      const codec = SchemaBinary.toCodec(Person)
+      assert.include(schemaError(() => Schema.encodeUnknownSync(codec)({ name: "Ada", age: "old" })).message, "age")
+      assert.include(schemaError(() => Schema.encodeUnknownSync(codec)({ name: "Ada" })).message, "age")
+      assert.include(schemaError(() => Schema.encodeUnknownSync(codec)("Ada")).message, "Expected object")
     })
 
     it("rejects a wrong runtime type for every leaf an exact schema can reach", () => {
@@ -2892,9 +2877,9 @@ describe("SchemaBinary", () => {
         [Schema.Struct({ a: Schema.String }), "a", "an object"]
       ]
       for (const [schema, value, expected] of cases) {
-        const direct = SchemaBinary.toCodecDirect(schema as Schema.Codec<unknown>)
+        const encode = SchemaBinary.encodeUnknownSync(schema as Schema.Codec<unknown>)
         assert.include(
-          schemaError(() => Schema.encodeUnknownSync(direct)(value)).message,
+          schemaError(() => encode(value)).message,
           `Expected ${expected}`,
           `${expected} for ${globalThis.String(value)}`
         )
@@ -2907,8 +2892,7 @@ describe("SchemaBinary", () => {
         Schema.String,
         Schema.Defect()
       )
-      const direct = SchemaBinary.toCodecDirect(ExitSchema as Schema.Codec<unknown, unknown>)
-      const sound = SchemaBinary.toCodec(ExitSchema as Schema.Codec<unknown, unknown>)
+      const codec = SchemaBinary.toCodec(ExitSchema as Schema.Codec<unknown, unknown>)
       const exits = [
         Exit.succeed({ id: "user-1" }),
         Exit.fail("nope"),
@@ -2916,31 +2900,31 @@ describe("SchemaBinary", () => {
         Exit.failCause(Cause.interrupt(7))
       ]
       for (const exit of exits) {
-        const bytes = Schema.encodeUnknownSync(direct)(exit)
-        assert.deepStrictEqual(Array.from(bytes), Array.from(Schema.encodeUnknownSync(sound)(exit)))
+        const bytes = SchemaBinary.encodeUnknownSync(ExitSchema)(exit)
+        assert.deepStrictEqual(Array.from(bytes), Array.from(Schema.encodeUnknownSync(codec)(exit)))
         assert.deepStrictEqual(
-          Schema.decodeUnknownSync(direct)(bytes.slice()),
-          Schema.decodeUnknownSync(sound)(bytes.slice())
+          Schema.decodeUnknownSync(codec)(bytes.slice()),
+          SchemaBinary.parser(ExitSchema).feedSync(bytes.slice())[0]
         )
       }
-      const decodedDie = Schema.decodeUnknownSync(direct)(
-        Schema.encodeUnknownSync(direct)(Exit.die(new Error("boom"))).slice()
+      const decodedDie = Schema.decodeUnknownSync(codec)(
+        SchemaBinary.encodeUnknownSync(ExitSchema)(Exit.die(new Error("boom"))).slice()
       ) as Exit.Exit<unknown, unknown>
       assert.isTrue(Exit.isFailure(decodedDie))
       const reason = (decodedDie as Exit.Failure<unknown, unknown>).cause.reasons[0] as Cause.Die
       assert.instanceOf(reason.defect, Error)
       assert.strictEqual((reason.defect as Error).message, "boom")
 
-      assert.isDefined(schemaError(() => Schema.encodeUnknownSync(direct)(Exit.succeed({ id: 42 }))))
-      assert.isDefined(schemaError(() => Schema.encodeUnknownSync(direct)("not an exit")))
+      assert.isDefined(schemaError(() => SchemaBinary.encodeUnknownSync(ExitSchema)(Exit.succeed({ id: 42 }))))
+      assert.isDefined(schemaError(() => SchemaBinary.encodeUnknownSync(ExitSchema)("not an exit")))
 
       const excess = Exit.succeed({ id: "ok", extra: true })
       assert.deepStrictEqual(
-        Array.from(Schema.encodeUnknownSync(direct)(excess)),
-        Array.from(Schema.encodeUnknownSync(sound)(excess))
+        Array.from(SchemaBinary.encodeUnknownSync(ExitSchema)(excess)),
+        Array.from(Schema.encodeUnknownSync(codec)(excess))
       )
       assert.include(
-        schemaError(() => Schema.encodeUnknownSync(direct, { onExcessProperty: "error" })(excess)).message,
+        schemaError(() => Schema.encodeUnknownSync(codec, { onExcessProperty: "error" })(excess)).message,
         "extra"
       )
       assert.include(
@@ -2954,27 +2938,29 @@ describe("SchemaBinary", () => {
       )
     })
 
-    it("rejects an inherited discriminator, like the schema pass", () => {
+    it("validates inherited discriminators before writing, while direct writers require own fields", () => {
       const schema = Schema.Union([
         Schema.Struct({ _tag: Schema.Literal("A"), value: Schema.Number }),
         Schema.Struct({ _tag: Schema.Literal("B"), value: Schema.String })
       ])
       const inherited = Object.assign(Object.create({ _tag: "A" }), { value: 1 })
       for (const options of [undefined, { fingerprint: true }]) {
-        const encodeDirect = Schema.encodeUnknownSync(SchemaBinary.toCodecDirect(schema, options))
-        assert.isDefined(schemaError(() => encodeDirect(inherited)))
+        const encodeCodec = Schema.encodeUnknownSync(SchemaBinary.toCodec(schema, options))
+        const expected = Schema.encodeUnknownSync(schema)(inherited)
+        assert.deepStrictEqual(encodeCodec(inherited), encodeCodec(expected))
+        assert.isDefined(schemaError(() => SchemaBinary.encoder(schema, options).encode(inherited)))
       }
     })
 
     it("reports excess properties when the call site asks for it", () => {
-      const direct = SchemaBinary.toCodecDirect(Person)
+      const codec = SchemaBinary.toCodec(Person)
       const excess = { name: "Ada", age: 36, extra: true }
       assert.deepStrictEqual(
-        Array.from(Schema.encodeUnknownSync(direct)(excess)),
+        Array.from(Schema.encodeUnknownSync(codec)(excess)),
         Array.from(encode(Person, { name: "Ada", age: 36 }))
       )
       assert.include(
-        schemaError(() => Schema.encodeUnknownSync(direct, { onExcessProperty: "error" })(excess)).message,
+        schemaError(() => Schema.encodeUnknownSync(codec, { onExcessProperty: "error" })(excess)).message,
         "extra"
       )
     })
@@ -2989,10 +2975,13 @@ describe("SchemaBinary", () => {
 
     it("falls back to toCodec when the binary layer cannot prove the schema", () => {
       const NonNegative = Schema.Number.check(Schema.isGreaterThanOrEqualTo(0))
-      const direct = SchemaBinary.toCodecDirect(NonNegative)
-      assert.isTrue(Schema.is(direct)(1))
-      assert.isFalse(Schema.is(direct)(-1))
-      assert.include(schemaError(() => Schema.encodeUnknownSync(direct)(-1)).message, "greater than or equal to 0")
+      const codec = SchemaBinary.toCodec(NonNegative)
+      assert.isTrue(Schema.is(codec)(1))
+      assert.isFalse(Schema.is(codec)(-1))
+      assert.include(
+        schemaError(() => SchemaBinary.encodeUnknownSync(NonNegative)(-1)).message,
+        "greater than or equal to 0"
+      )
     })
   })
 
@@ -3046,34 +3035,58 @@ describe("SchemaBinary", () => {
       }
     }
 
-    it("passes an unchanged value to the binary writer using the shared success result", () => {
-      const codec = SchemaBinary.toCodec(Schema.Struct({ age: Schema.Number }))
-      const input = SchemaAST.getLastEncoding(Schema.flip(codec).ast)
-      assert(SchemaAST.isDeclaration(input))
-      const parse = input.getParser()
-
-      assert.strictEqual(parse({ age: 42 }, SchemaAST.defaultParseOptions), InternalParser.sameExit)
-      assert.strictEqual(parse({ age: 43 }, SchemaAST.defaultParseOptions), InternalParser.sameExit)
-    })
-
-    it("preserves the value representation without introducing named helper references", () => {
+    it("keeps the ordinary value schema in projections and representations", () => {
       const Person = Schema.Struct({ age: Schema.Number })
       for (const schema of [Person, Person.annotate({ identifier: "Person" })]) {
-        const value = Schema.toRepresentation(schema)
-        const input = {
-          _tag: "Declaration",
-          annotations: { expected: "binary value" },
-          typeParameters: [value.representation],
-          checks: []
-        } as const
-        assert.deepStrictEqual(Schema.toRepresentation(Schema.flip(SchemaBinary.toCodecDirect(schema))), {
-          representation: input,
-          references: value.references
-        })
-        assert.deepStrictEqual(Schema.toRepresentation(Schema.flip(SchemaBinary.toCodec(schema))), {
-          representation: { ...input, typeParameters: [input] },
-          references: value.references
-        })
+        const codec = SchemaBinary.toCodec(schema)
+        assert.strictEqual(Schema.toType(codec).ast, schema.ast)
+        assert.deepStrictEqual(Schema.toRepresentation(Schema.flip(codec)), Schema.toRepresentation(schema))
+      }
+    })
+
+    it("validates before writing and reads input getters once", () => {
+      const schema = Schema.Struct({ age: Schema.Number })
+      const codec = SchemaBinary.toCodec(schema)
+      let reads = 0
+      const bytes = Schema.encodeUnknownSync(codec)({
+        get age() {
+          reads++
+          return 42
+        }
+      })
+      assert.strictEqual(reads, 1)
+      assert.deepStrictEqual(Schema.decodeUnknownSync(codec)(bytes), { age: 42 })
+      assert.throws(
+        () => Schema.encodeUnknownSync(SchemaBinary.toCodec(Schema.Int), { disableChecks: true })(1.5),
+        Schema.SchemaError
+      )
+      assert.throws(() => Schema.encodeUnknownSync(SchemaBinary.toCodec(Schema.Unknown))(() => 1), Schema.SchemaError)
+    })
+
+    it("checks the wire-selected union member even after schema validation", () => {
+      const schema = Schema.Union([
+        Schema.Struct({ tag: Schema.Literal("x"), n: Schema.Number }),
+        Schema.Struct({ tag: Schema.Literal("x"), version: Schema.Literal("v"), n: Schema.String })
+      ])
+      const value = { tag: "x", version: "v", n: "wrong for the first wire variant" }
+      assert.isTrue(Schema.is(schema)(value))
+      // The writer selects by discriminators, so its chosen member must still validate n.
+      for (const fingerprint of [false, true]) {
+        const codec = SchemaBinary.toCodec(schema, { fingerprint })
+        assert.throws(() => Schema.encodeUnknownSync(codec)(value), Schema.SchemaError, /number/)
+      }
+    })
+
+    it("rejects cycles in direct encoders too", () => {
+      interface Tree {
+        readonly children: ReadonlyArray<Tree>
+      }
+      const tree: Schema.Codec<Tree> = Schema.suspend(() => Schema.Struct({ children: Schema.Array(tree) }))
+      const cyclic: { children: Array<Tree> } = { children: [] }
+      cyclic.children.push(cyclic)
+      for (const encoder of [SchemaBinary.encoder(tree), SchemaBinary.encoder(tree, { dictionary: true })]) {
+        assert.throws(() => encoder.encode(cyclic), Schema.SchemaError, /acyclic/)
+        assert.throws(() => encoder.encodeMany([cyclic]), Schema.SchemaError, /acyclic/)
       }
     })
 
@@ -3383,6 +3396,23 @@ describe("SchemaBinary", () => {
           assert.include(error.message, "Expected a number")
           assert.include(error.message, "at [1]")
         }
+      }))
+
+    it.effect("encode rejects cycles in recursive inputs", () =>
+      Effect.gen(function*() {
+        interface Tree {
+          readonly children: ReadonlyArray<Tree>
+        }
+        const tree: Schema.Codec<Tree> = Schema.suspend(() => Schema.Struct({ children: Schema.Array(tree) }))
+        const cyclic: { children: Array<Tree> } = { children: [] }
+        cyclic.children.push(cyclic)
+        const error = yield* Stream.make(cyclic).pipe(
+          Stream.pipeThroughChannel(SchemaBinary.encode(tree)()),
+          Stream.runCollect,
+          Effect.flip
+        )
+        assert.instanceOf(error, Schema.SchemaError)
+        assert.include(error.message, "acyclic")
       }))
 
     it.effect("encode reports excess properties", () =>

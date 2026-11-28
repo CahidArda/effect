@@ -26,8 +26,6 @@ import { dual, memoize } from "../Function.ts"
 import * as HashMap from "../HashMap.ts"
 import * as HashSet from "../HashSet.ts"
 import { assignProperty } from "../internal/record.ts"
-import * as CompilerRegistry from "../internal/schema/compilerRegistry.ts"
-import * as InternalParserProtocol from "../internal/schema/parser.ts"
 import { getStackTraceLimit, setStackTraceLimit } from "../internal/stackTraceLimit.ts"
 import * as Utf8 from "../internal/utf8.ts"
 import * as Option from "../Option.ts"
@@ -82,8 +80,6 @@ export interface toCodec<S extends Schema.Constraint> extends
 
 const codecCache = new WeakMap<Schema.Constraint, toCodec<any>>()
 const fingerprintCodecCache = new WeakMap<Schema.Constraint, toCodec<any>>()
-const directCodecCache = new WeakMap<Schema.Constraint, toCodec<any>>()
-const directFingerprintCodecCache = new WeakMap<Schema.Constraint, toCodec<any>>()
 const strictCodecCache = new WeakMap<Schema.Constraint, toCodec<any>>()
 
 /**
@@ -132,15 +128,8 @@ export function toCodec<S extends Schema.Constraint>(schema: S, options?: Option
   const cache = options?.fingerprint === true ? fingerprintCodecCache : codecCache
   const cached = cache.get(schema)
   if (cached !== undefined) return cached
-  const { exact, layout, recursive, target } = compileTarget(schema)
-  const mode = compileMode(layout, options?.fingerprint)
-  const trusted: Trusted | undefined = exact ? { value: undefined } : undefined
-  const codec = assembleCodec<S>(
-    trusted === undefined ? target : withTrustedDecode(target, trusted, recursive),
-    layout,
-    mode,
-    trusted
-  )
+  const { layout, target } = compileTarget(schema)
+  const codec = assembleCodec<S>(target, layout, compileMode(layout, options?.fingerprint))
   cache.set(schema, codec)
   return codec
 }
@@ -154,67 +143,19 @@ export function toCodec<S extends Schema.Constraint>(schema: S, options?: Option
 export function toCodecStrict<S extends Schema.Constraint>(schema: S): toCodec<S> {
   const cached = strictCodecCache.get(schema)
   if (cached !== undefined) return cached
-  const { exact, layout, recursive, target } = compileTarget(schema)
-  const trusted: Trusted | undefined = exact ? { value: undefined } : undefined
-  const codec = assembleCodec<S>(
-    trusted === undefined ? target : withTrustedDecode(target, trusted, recursive),
-    layout,
-    strictMode,
-    trusted
-  )
+  const { layout, target } = compileTarget(schema)
+  const codec = assembleCodec<S>(target, layout, strictMode)
   strictCodecCache.set(schema, codec)
-  return codec
-}
-
-/**
- * Derives the {@link toCodec} codec without the schema pass around the binary
- * layer.
- *
- * Only schemas the binary layer already validates on its own take the direct
- * path; anything else falls back to {@link toCodec}. A direct codec encodes and
- * decodes the same values as {@link toCodec} but is not a sound `Schema.is`
- * guard, so it is only for callers that never guard on it. Derived codecs are
- * memoized by schema identity and wire mode.
- *
- * @internal
- */
-export function toCodecDirect<S extends Schema.Constraint>(schema: S, options?: Options): toCodec<S> {
-  const cache = options?.fingerprint === true ? directFingerprintCodecCache : directCodecCache
-  const cached = cache.get(schema)
-  if (cached !== undefined) return cached
-  const { exact, exitSuccess, layout, target } = compileTarget(schema)
-  if (!exact) {
-    if (!exitSuccess) return toCodec(schema, options)
-    const trusted: Trusted = { value: undefined }
-    const codec = assembleCodec<S>(
-      withExitSuccessDecode(target, trusted),
-      layout,
-      compileMode(layout, options?.fingerprint),
-      trusted,
-      true
-    )
-    cache.set(schema, codec)
-    return codec
-  }
-  const codec = assembleCodec<S>(
-    Schema.make(valueInput(SchemaAST.toType(target.ast), true)),
-    layout,
-    compileMode(layout, options?.fingerprint),
-    undefined
-  )
-  cache.set(schema, codec)
   return codec
 }
 
 function assembleCodec<S extends Schema.Constraint>(
   target: Schema.Constraint,
   layout: Layout,
-  mode: Mode,
-  trusted: Trusted | undefined,
-  successOnly = false
+  mode: Mode
 ): toCodec<S> {
   return (Schema.Uint8Array as Schema.instanceOf<Uint8Array<ArrayBuffer>>).pipe(
-    Schema.decodeTo(target, makeTransformation(layout, mode, trusted, successOnly))
+    Schema.decodeTo(target, makeTransformation(layout, mode))
   ) as unknown as toCodec<S>
 }
 
@@ -231,16 +172,16 @@ export function encodeUnknownSync<S extends Schema.Constraint>(
   schema: S,
   options?: SchemaAST.ParseOptions & Options
 ): (value: unknown) => Uint8Array<ArrayBuffer> {
-  const { exact, exitSuccess, layout } = compileTarget(schema)
+  const { exact, exitSuccess, layout, recursive } = compileTarget(schema)
   const mode = compileMode(layout, options?.fingerprint)
   const parseOptions: SchemaAST.ParseOptions = options ?? SchemaAST.defaultParseOptions
-  if (!exact || parseOptions.onExcessProperty === "error") {
+  if (!exact || recursive || parseOptions.onExcessProperty === "error") {
     const fallback = Schema.encodeUnknownSync(
       toCodec(schema, options) as unknown as Schema.ConstraintEncoder<unknown, never>,
       options
     ) as (value: unknown) => Uint8Array<ArrayBuffer>
     // The binary layer drops excess keys instead of reporting them.
-    if (!exitSuccess || parseOptions.onExcessProperty === "error") return fallback
+    if (!exitSuccess || recursive || parseOptions.onExcessProperty === "error") return fallback
     return (value) => {
       if (!isSuccessExit(value)) return fallback(value)
       try {
@@ -271,9 +212,9 @@ export function encodeManyUnknownSync<S extends Schema.Constraint>(
   schema: S,
   options?: SchemaAST.ParseOptions & Options
 ): (values: ReadonlyArray<unknown>) => Uint8Array<ArrayBuffer> {
-  const { exact, layout } = compileTarget(schema)
+  const { exact, layout, recursive } = compileTarget(schema)
   const parseOptions: SchemaAST.ParseOptions = options ?? SchemaAST.defaultParseOptions
-  if (!exact || parseOptions.onExcessProperty === "error") {
+  if (!exact || recursive || parseOptions.onExcessProperty === "error") {
     const encode = encodeUnknownSync(schema, options)
     return (values) => concatFrames(values.map(encode))
   }
@@ -415,14 +356,14 @@ export function encoder<S extends Schema.Constraint>(
   schema: S,
   options?: SchemaAST.ParseOptions & Options & StreamOptions
 ): Encoder {
-  const { exact, layout, target } = compileTarget(schema)
+  const { exact, layout, recursive, target } = compileTarget(schema)
   const dictionary = requireDictionary(exact, options)
   const encode = encodeUnknownSync(schema, options)
   const encodeMany = encodeManyUnknownSync(schema, options)
   if (!dictionary) return { encode, encodeMany }
   const mode = compileMode(layout, options?.fingerprint)
   const parseOptions: SchemaAST.ParseOptions = options ?? SchemaAST.defaultParseOptions
-  const validate = parseOptions.onExcessProperty === "error"
+  const validate = recursive || parseOptions.onExcessProperty === "error"
     ? Schema.encodeUnknownSync(
       target as Schema.ConstraintEncoder<unknown, never>,
       options
@@ -438,7 +379,16 @@ export function encoder<S extends Schema.Constraint>(
   }
   return {
     encode: (value) =>
-      run(() => encodeFrame(layout, validate === undefined ? value : validate(value), parseOptions, mode, dict)),
+      run(() =>
+        encodeFrame(
+          layout,
+          validate === undefined ? value : validate(value),
+          parseOptions,
+          mode,
+          dict,
+          validate !== undefined
+        )
+      ),
     encodeMany: (values) =>
       run(() =>
         encodeFrames(
@@ -446,7 +396,8 @@ export function encoder<S extends Schema.Constraint>(
           validate === undefined ? values : values.map(validate),
           parseOptions,
           mode,
-          dict
+          dict,
+          validate !== undefined
         )
       )
   }
@@ -692,20 +643,21 @@ export const encode = <S extends Schema.Constraint>(
 > => {
   // Everything here depends only on schema and options, so it is derived once
   // per channel rather than once per run.
-  const { exact, layout, target } = compileTarget(schema)
+  const { exact, layout, recursive, target } = compileTarget(schema)
   const parseOptions: SchemaAST.ParseOptions = options ?? SchemaAST.defaultParseOptions
   const mode = compileMode(layout, options?.fingerprint)
+  const validated = !exact || recursive || parseOptions.onExcessProperty === "error"
   const write = (
     values: ReadonlyArray<unknown>
   ): Effect.Effect<Arr.NonEmptyReadonlyArray<Uint8Array<ArrayBuffer>>, Schema.SchemaError> => {
     try {
-      return Effect.succeed(Arr.of(encodeFrames(layout, values, parseOptions, mode)))
+      return Effect.succeed(Arr.of(encodeFrames(layout, values, parseOptions, mode, undefined, validated)))
     } catch (e) {
       if (e instanceof IssueError) return Effect.fail(new Schema.SchemaError(e.issue))
       return Effect.die(e)
     }
   }
-  if (exact && parseOptions.onExcessProperty !== "error") {
+  if (!validated) {
     return Channel.fromTransform((upstream, _scope) => Effect.sync(() => Effect.flatMap(upstream, write)))
   }
   // One schema pass per chunk brings the values to the binary-adjusted encoded
@@ -2857,8 +2809,7 @@ function isExact(root: SchemaAST.AST): boolean {
         return (ast.options?.mode ?? "anyOf") === "anyOf" && ast.types.every(exact)
       // The layout compiles straight through a suspend, so the binary layer
       // validates whatever the thunk returns. Only decoding gets to act on
-      // this: encoding a recursive schema still needs the cycle walk, which is
-      // why {@link toCodec} keeps the schema pass on that side.
+      // this: direct encoding still needs the cycle walk before writing.
       case "Suspend": {
         const seen = walked.get(ast)
         if (seen !== undefined) return seen
@@ -3181,6 +3132,8 @@ function matchesLayout(layout: Layout, value: unknown): boolean {
 }
 
 interface EncodeContext {
+  // Only the immediate schema-validated output can skip structural checks.
+  validated: boolean
   readonly options: SchemaAST.ParseOptions
   readonly positional: boolean
   indexSignatures: IndexSignatureCache | undefined
@@ -3393,7 +3346,7 @@ function encodeExtraPairs(
   for (const [key, signature, keyBytes] of pairs) {
     const keyLength = keyBytes === undefined ? key.length : keyBytes.length
     const value = obj[key]
-    const wire = valueWireCode(signature.layout, value, ctx.options)
+    const wire = valueWireCode(signature.layout, value, ctx.options, ctx.validated)
     const kind = wire % FIELD_WIRE_FACTOR
     if (keys === undefined) {
       w.uvarint(keyLength * FIELD_WIRE_FACTOR + kind)
@@ -3421,20 +3374,20 @@ function encodeExtraPairs(
 
 // Decimal scale rides above the low three kind bits internally, avoiding a
 // second decimalScale scan when the payload is written.
-function valueWireCode(layout: Layout, value: unknown, options: SchemaAST.ParseOptions): number {
+function valueWireCode(layout: Layout, value: unknown, options: SchemaAST.ParseOptions, validated = false): number {
   if (layout._ === "literal") {
-    if (!hasLiteral(layout, value)) encodeFail(literalExpected(layout), value, options)
-    return valueWireCode(layout.leaf, value, options)
+    if (!validated && !hasLiteral(layout, value)) encodeFail(literalExpected(layout), value, options)
+    return valueWireCode(layout.leaf, value, options, validated)
   }
   switch (layout._) {
     case "bool":
-      if (typeof value !== "boolean") encodeFail("a boolean", value, options)
+      if (!validated && typeof value !== "boolean") encodeFail("a boolean", value, options)
       return value ? FIELD_WIRE_TRUE : FIELD_WIRE_FALSE
     case "number":
-      if (typeof value !== "number") encodeFail("a number", value, options)
+      if (!validated && typeof value !== "number") encodeFail("a number", value, options)
       if (isVarintNumber(value)) return FIELD_WIRE_VARINT
       {
-        const scale = decimalScale(value)
+        const scale = decimalScale(value as number)
         return scale === 0 ? FIELD_WIRE_FIXED64 : scale * FIELD_WIRE_FACTOR + FIELD_WIRE_DECIMAL
       }
     case "int":
@@ -3478,7 +3431,7 @@ function encodeWirePayload(ctx: EncodeContext, layout: Layout, value: unknown, w
 }
 
 function encodeStructField(ctx: EncodeContext, field: Field, value: unknown, w: Writer) {
-  const wire = valueWireCode(field.layout, value, ctx.options)
+  const wire = valueWireCode(field.layout, value, ctx.options, ctx.validated)
   const kind = wire % FIELD_WIRE_FACTOR
   if (kind === FIELD_WIRE_SIZED) {
     const mark = w.idAndMark(field.tagBytes)
@@ -3531,7 +3484,7 @@ function encodeStructFields(ctx: EncodeContext, layout: StructLayout, value: obj
   for (let i = 0; i < fields.length; i++) {
     const field = fields[i]
     const name = field.name
-    if (!Object.hasOwn(obj, name)) {
+    if ((!ctx.validated || field.optional) && !Object.hasOwn(obj, name)) {
       if (field.optional) continue
       issuePath[issuePathLen++] = name
       throw issueError(new SchemaIssue.MissingKey(field.annotations))
@@ -3560,7 +3513,7 @@ function encodeStructPositional(ctx: EncodeContext, layout: StructLayout, value:
   for (let i = 0; i < fields.length; i++) {
     const field = fields[i]
     const name = field.name
-    const present = Object.hasOwn(obj, name)
+    const present = ctx.validated && !field.optional || Object.hasOwn(obj, name)
     if (field.optional) {
       // Resolve the bitmap address again after any arena growth.
       if (present) w.buf[w.start + bitmap + (optionalIndex >> 3)] |= 1 << (optionalIndex & 7)
@@ -4056,7 +4009,7 @@ function findDiscriminator(variants: ReadonlyArray<VariantRow>): Discriminator |
   return undefined
 }
 
-// An inherited sentinel does not select a variant, matching the schema pass.
+// Wire variant selection only considers own discriminators.
 function hasSentinels(variant: VariantRow, value: Record<PropertyKey, unknown>): boolean {
   const sentinels = variant.sentinels
   for (let i = 0; i < sentinels.length; i++) {
@@ -4118,31 +4071,31 @@ function encodeUnion(ctx: EncodeContext, layout: UnionLayout, value: unknown, w:
 function encodeValue(ctx: EncodeContext, layout: Layout, value: unknown, w: Writer): void {
   switch (layout._) {
     case "literal":
-      if (!hasLiteral(layout, value)) encodeFail(literalExpected(layout), value, ctx.options)
+      if (!ctx.validated && !hasLiteral(layout, value)) encodeFail(literalExpected(layout), value, ctx.options)
       encodeValue(ctx, layout.leaf, value, w)
       return
     case "bool":
-      if (typeof value !== "boolean") encodeFail("a boolean", value, ctx.options)
+      if (!ctx.validated && typeof value !== "boolean") encodeFail("a boolean", value, ctx.options)
       w.byte(value === true ? 1 : 0)
       return
     case "null":
-      if (value !== null) encodeFail("null", value, ctx.options)
+      if (!ctx.validated && value !== null) encodeFail("null", value, ctx.options)
       return
     case "undefined":
-      if (value !== undefined) encodeFail("undefined", value, ctx.options)
+      if (!ctx.validated && value !== undefined) encodeFail("undefined", value, ctx.options)
       return
     case "number": {
-      if (typeof value !== "number") encodeFail("a number", value, ctx.options)
+      if (!ctx.validated && typeof value !== "number") encodeFail("a number", value, ctx.options)
       if (isVarintNumber(value)) {
-        w.numberVarint(value)
+        w.numberVarint(value as number)
         return
       }
-      const scale = decimalScale(value)
+      const scale = decimalScale(value as number)
       if (scale > 0) {
-        w.numberVarint(Math.round(value * POW10[scale]))
+        w.numberVarint(Math.round((value as number) * POW10[scale]))
         w.byte(scale)
       } else {
-        w.f64(value)
+        w.f64(value as number)
       }
       return
     }
@@ -4153,23 +4106,23 @@ function encodeValue(ctx: EncodeContext, layout: Layout, value: unknown, w: Writ
       return
     }
     case "string": {
-      if (typeof value !== "string") encodeFail("a string", value, ctx.options)
+      if (!ctx.validated && typeof value !== "string") encodeFail("a string", value, ctx.options)
       const dict = ctx.dict
-      if (dict === undefined) w.string(value)
-      else encodeString(dict, layout, value, w)
+      if (dict === undefined) w.string(value as string)
+      else encodeString(dict, layout, value as string, w)
       return
     }
     case "symbol":
-      if (typeof value !== "symbol") encodeFail("a symbol", value, ctx.options)
+      if (!ctx.validated && typeof value !== "symbol") encodeFail("a symbol", value, ctx.options)
       encodeSymbol(ctx, value, w)
       return
     case "bytes":
-      if (!(value instanceof Uint8Array)) encodeFail("a Uint8Array", value, ctx.options)
-      w.bytes(value)
+      if (!ctx.validated && !(value instanceof Uint8Array)) encodeFail("a Uint8Array", value, ctx.options)
+      w.bytes(value as Uint8Array)
       return
     case "bigint":
-      if (typeof value !== "bigint") encodeFail("a bigint", value, ctx.options)
-      w.zigzag(value)
+      if (!ctx.validated && typeof value !== "bigint") encodeFail("a bigint", value, ctx.options)
+      w.zigzag(value as bigint)
       return
     // `disableChecks` can bypass the range check used to select these layouts.
     case "i32":
@@ -4309,19 +4262,29 @@ function encodeValue(ctx: EncodeContext, layout: Layout, value: unknown, w: Writ
       return
     }
     case "struct": {
-      if (!Predicate.isObject(value) || Array.isArray(value)) encodeFail("an object", value, ctx.options)
-      if (ctx.positional) encodeStructPositional(ctx, layout, value, w)
-      else encodeStructFields(ctx, layout, value, w)
+      if (!ctx.validated && (!Predicate.isObject(value) || Array.isArray(value))) {
+        encodeFail("an object", value, ctx.options)
+      }
+      if (ctx.positional) encodeStructPositional(ctx, layout, value as object, w)
+      else encodeStructFields(ctx, layout, value as object, w)
       return
     }
     case "array": {
-      if (!Array.isArray(value)) encodeFail("an array", value, ctx.options)
-      encodeArray(ctx, layout, value, w)
+      if (!ctx.validated && !Array.isArray(value)) encodeFail("an array", value, ctx.options)
+      encodeArray(ctx, layout, value as ReadonlyArray<unknown>, w)
       return
     }
-    case "union":
-      encodeUnion(ctx, layout, value, w)
+    case "union": {
+      // The writer selects its own member; schema validation does not identify it.
+      const validated = ctx.validated
+      ctx.validated = false
+      try {
+        encodeUnion(ctx, layout, value, w)
+      } finally {
+        ctx.validated = validated
+      }
       return
+    }
     case "never":
       throw issueError(new SchemaIssue.InvalidType(layout.ast, value, ctx.options))
   }
@@ -4348,9 +4311,11 @@ function runFrames(
   values: ReadonlyArray<unknown> | undefined,
   options: SchemaAST.ParseOptions,
   mode: Mode,
-  dict: DictWrite | undefined
+  dict: DictWrite | undefined,
+  validated = false
 ): Uint8Array<ArrayBuffer> {
   const ctx: EncodeContext = {
+    validated,
     options,
     positional: mode.positional,
     indexSignatures: undefined,
@@ -4395,9 +4360,10 @@ function encodeFrames(
   values: ReadonlyArray<unknown>,
   options: SchemaAST.ParseOptions,
   mode: Mode,
-  dict?: DictWrite | undefined
+  dict?: DictWrite | undefined,
+  validated = false
 ): Uint8Array<ArrayBuffer> {
-  return runFrames(layout, undefined, values, options, mode, dict)
+  return runFrames(layout, undefined, values, options, mode, dict, validated)
 }
 
 function encodeFrame(
@@ -4405,9 +4371,10 @@ function encodeFrame(
   value: unknown,
   options: SchemaAST.ParseOptions,
   mode: Mode,
-  dict?: DictWrite | undefined
+  dict?: DictWrite | undefined,
+  validated = false
 ): Uint8Array<ArrayBuffer> {
-  return runFrames(layout, value, undefined, options, mode, dict)
+  return runFrames(layout, value, undefined, options, mode, dict, validated)
 }
 
 // The direct paths bypass the schema pass for values the binary layer fully
@@ -5347,26 +5314,20 @@ function decodeOneShot(
 
 function makeTransformation(
   layout: Layout,
-  mode: Mode,
-  trusted: Trusted | undefined,
-  successOnly = false
+  mode: Mode
 ): SchemaTransformation.Transformation<unknown, Uint8Array<ArrayBuffer>> {
   return SchemaTransformation.transformEffect({
     decode: (bytes: Uint8Array<ArrayBuffer>, options) => {
       try {
-        const value = decodeOneShot(layout, bytes, options, mode)
-        if (
-          trusted !== undefined && Predicate.isObjectOrArray(value) &&
-          (!successOnly || isSuccessExit(value))
-        ) trusted.value = value
-        return Effect.succeed(value)
+        return Effect.succeed(decodeOneShot(layout, bytes, options, mode))
       } catch (e) {
         return e instanceof IssueError ? Effect.fail(e.issue) : Effect.die(e)
       }
     },
     encode: (value: unknown, options) => {
       try {
-        return Effect.succeed(encodeFrame(layout, value, options, mode))
+        // The ordinary codec has already validated and transformed this value.
+        return Effect.succeed(encodeFrame(layout, value, options, mode, undefined, true))
       } catch (e) {
         return e instanceof IssueError ? Effect.fail(e.issue) : Effect.die(e)
       }
@@ -5401,119 +5362,17 @@ function compileTarget(schema: Schema.Constraint): CompiledTarget {
   return compileTargetFromAst(schema.ast)
 }
 
-// The value the binary decoder produced most recently. The schema pass around
-// the decode runs straight after it, so one slot is all the handoff needs, and
-// a value that misses the slot just pays the real check. The slot holds that
-// one value until the next decode replaces it.
-interface Trusted {
-  value: object | undefined
-}
-
-function takeTrusted(trusted: Trusted, input: unknown): boolean {
-  if (trusted.value === undefined || input !== trusted.value) return false
-  trusted.value = undefined
-  return true
-}
-
-function withTrustedDecode(
-  target: Schema.Constraint,
-  trusted: Trusted,
-  recursive: boolean
-): Schema.Constraint {
-  const type = SchemaAST.toType(target.ast)
-  // The parameter's type side validates values. Its encoded side admits writer
-  // inputs. flip selects the writer side, while toType keeps value validation.
-  // Recursive values need validation in both directions for the cycle check.
-  const validation = recursive ? type : SchemaAST.decodeTo(
-    valueInput(type, true),
-    valueInput(type, false),
-    SchemaTransformation.passthrough()
-  )
-  return Schema.make(
-    new SchemaAST.Declaration(
-      [validation],
-      ([side]) => {
-        const resolve = CompilerRegistry.resolve(side).resolve ?? CompilerRegistry.resolve
-        let parse: SchemaParser.Parser
-        return (input, _ast, options) => {
-          if (takeTrusted(trusted, input)) return InternalParserProtocol.sameExit
-          // Resolve the projection with its parameter's compiler configuration.
-          // The internal parser preserves the shared unchanged-input exit.
-          parse ??= resolve(SchemaAST.toType(side)).parser
-          return parse(input, options) as Effect.Effect<unknown, SchemaIssue.Issue>
-        }
-      },
-      { expected: "binary value" }
-    )
-  )
-}
-
-// Success exits with an exact success schema are fully validated by the binary
-// layer, so only failure exits pay the schema pass for their cause's error and
-// defect encodings. The type parameter flips with the direction, so the same
-// fallback decodes binary failure exits and encodes failure exits back to the
-// wire representation. Under `onExcessProperty: "error"` only decoder-produced
-// values bypass the pass: the binary layer drops unknown keys instead of
-// reporting them, so other success exits keep the schema pass. It is not a
-// sound `Schema.is` guard, which is why only {@link toCodecDirect} uses it.
-function withExitSuccessDecode(target: Schema.Constraint, trusted: Trusted): Schema.Constraint {
+// Check cycles before parsing either side of a recursive schema.
+function withCycleGuard(target: Schema.Constraint): Schema.Constraint {
   return Schema.declareConstructor<unknown>()(
     [target],
     ([codec]) => {
-      const parse = SchemaParser.decodeUnknownEffect(codec as Schema.ConstraintDecoder<unknown>)
-      return (input, _ast, options) =>
-        takeTrusted(trusted, input) ||
-          (isSuccessExit(input) && options.onExcessProperty !== "error")
-          ? Effect.succeed(input)
+      const parse = SchemaParser.decodeUnknownEffect(codec)
+      return (input, ast, options) =>
+        isCyclic(input)
+          ? Effect.fail(new SchemaIssue.InvalidType(ast, input, options))
           : parse(input, options)
-    },
-    { expected: "binary exit value" }
-  )
-}
-
-// Both directions share the original value schema as a dependency. Attaching
-// the direction codec to that schema would make AOT compile its body twice.
-// The binary writer validates its input but drops excess properties, so writer
-// inputs still need the schema pass when the caller asks to report them.
-function valueInput(type: SchemaAST.AST, writer: boolean): SchemaAST.Declaration {
-  return new SchemaAST.Declaration(
-    [type],
-    ([type]) => {
-      let parse: SchemaParser.Parser
-      return (input, _ast, options) => {
-        if (writer && options.onExcessProperty !== "error") return InternalParserProtocol.sameExit
-        parse ??= CompilerRegistry.resolve(type).parser
-        return parse(input, options) as Effect.Effect<unknown, SchemaIssue.Issue>
-      }
-    },
-    { expected: "binary value" }
-  )
-}
-
-// Skip the cycle walk once for structurally decoded values.
-function withCycleGuard(target: Schema.Constraint): Schema.Constraint {
-  const type = Schema.make(SchemaAST.toType(target.ast))
-  const decoded = new WeakSet<object>()
-  const guard = Schema.declareConstructor<unknown>()(
-    [type],
-    ([type]) => (input, ast, options) => {
-      if (Predicate.isObjectOrArray(input) && decoded.delete(input)) {
-        return Effect.succeed(input)
-      }
-      return isCyclic(input)
-        ? Effect.fail(new SchemaIssue.InvalidType(ast, input, options))
-        : SchemaParser.decodeUnknownEffect(type)(input, options)
     },
     { expected: "acyclic value" }
   )
-  return Schema.decodeTo(
-    guard,
-    SchemaTransformation.transform({
-      decode: (value) => {
-        if (Predicate.isObjectOrArray(value)) decoded.add(value)
-        return value
-      },
-      encode: (value) => value
-    })
-  )(target)
 }

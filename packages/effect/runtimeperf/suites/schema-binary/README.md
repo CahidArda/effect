@@ -63,9 +63,9 @@ fixed-width schemas in default and fingerprint mode. Each operation processes
 all 256 packets, either as separate frames or as one array frame. Divide
 `ns/op` by 256 for `ns/packet`.
 
-`Schema.Int` retains schema validation. `Schema.Number` and fixed-width schemas
-can skip that pass, so comparing the latter two measures the encoding choice.
-The harness controls warmup, rounds, and registration order.
+All codec cases run ordinary schema validation before writing. The writer skips
+redundant type checks but retains integer and fixed-width range checks required
+by the wire format. The harness controls warmup, rounds, and registration order.
 
 ## Size reports
 

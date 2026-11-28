@@ -553,7 +553,6 @@ describe("SchemaBinary compiler configuration", { concurrent: false }, () => {
         const Schema = await import("effect/Schema")
         const SchemaBinary = await import("effect/encoding/SchemaBinary")
         const SchemaJITCompiler = await import("effect/schema/SchemaJITCompiler")
-        const Codegen = await import("effect/internal/schema/codegen")
         if (mode === "global") await import("effect/schema/SchemaJITCompiler/enable")
 
         const Person = Schema.Struct({ age: Schema.Number })
@@ -566,60 +565,37 @@ describe("SchemaBinary compiler configuration", { concurrent: false }, () => {
           SchemaJITCompiler.enable(projected.ast)
           SchemaJITCompiler.enable(Schema.flip(projected).ast)
         }
-        const getParser = Person.ast.getParser.bind(Person.ast)
-        let parserCalls = 0
-        Person.ast.getParser = (...args) => {
-          const parse = getParser(...args)
-          return (input, options) => {
-            parserCalls++
-            return parse(input, options)
+        const encode = Schema.encodeUnknownSync(codec)
+        const decode = Schema.decodeUnknownSync(codec)
+        const bytes = encode({ age: 42 })
+        const person: { age: unknown } = decode(bytes)
+        assert.deepStrictEqual(person, { age: 42 })
+        switch (operation) {
+          case "encode": {
+            const checked = Schema.encodeUnknownSync(codec, { onExcessProperty: "error" })
+            assert.deepStrictEqual(checked({ age: 42 }), bytes)
+            assert.throws(() => checked({ age: 42, extra: true }), Schema.SchemaError)
+            break
+          }
+          case "guard": {
+            const is = Schema.is(codec)
+            assert.isTrue(is(person))
+            person.age = "wrong"
+            assert.isFalse(is(person))
+            break
+          }
+          case "projection": {
+            const encodeValue = Schema.encodeUnknownSync(projected)
+            assert.deepStrictEqual(encodeValue({ age: 42, extra: true }), { age: 42 })
+            assert.throws(() => encodeValue({ age: "wrong" }), Schema.SchemaError, /age/)
+            assert.throws(
+              () => Schema.decodeUnknownSync(projected, { onExcessProperty: "error" })({ age: 42, extra: true }),
+              Schema.SchemaError
+            )
+            break
           }
         }
-        const generate = vi.spyOn(Codegen, "generate")
-        const compiledPerson = () => generate.mock.calls.some(([ast]) => ast === Person.ast)
-        try {
-          const encode = Schema.encodeUnknownSync(codec)
-          const decode = Schema.decodeUnknownSync(codec)
-          const bytes = encode({ age: 42 })
-          const person: { age: unknown } = decode(bytes)
-          assert.deepStrictEqual(person, { age: 42 })
-          assert.strictEqual(parserCalls, 0)
-          assert.isFalse(compiledPerson())
-          switch (operation) {
-            case "encode": {
-              const checked = Schema.encodeUnknownSync(codec, { onExcessProperty: "error" })
-              assert.deepStrictEqual(checked({ age: 42 }), bytes)
-              assert.strictEqual(parserCalls, mode === "interpreter" ? 1 : 0)
-              assert.strictEqual(compiledPerson(), mode !== "interpreter")
-              assert.throws(() => checked({ age: 42, extra: true }), Schema.SchemaError)
-              break
-            }
-            case "guard": {
-              const is = Schema.is(codec)
-              assert.isTrue(is(person))
-              assert.strictEqual(parserCalls, mode === "interpreter" ? 1 : 0)
-              assert.strictEqual(compiledPerson(), mode !== "interpreter")
-              person.age = "wrong"
-              assert.isFalse(is(person))
-              break
-            }
-            case "projection": {
-              const encodeValue = Schema.encodeUnknownSync(projected)
-              assert.deepStrictEqual(encodeValue({ age: 42, extra: true }), { age: 42 })
-              assert.strictEqual(parserCalls, mode === "interpreter" ? 1 : 0)
-              assert.strictEqual(compiledPerson(), mode !== "interpreter")
-              assert.throws(() => encodeValue({ age: "wrong" }), Schema.SchemaError, /age/)
-              assert.throws(
-                () => Schema.decodeUnknownSync(projected, { onExcessProperty: "error" })({ age: 42, extra: true }),
-                Schema.SchemaError
-              )
-              break
-            }
-          }
-          assert.throws(() => encode({ age: "wrong" }), Schema.SchemaError)
-        } finally {
-          generate.mockRestore()
-        }
+        assert.throws(() => encode({ age: "wrong" }), Schema.SchemaError)
       })
     }
   }
