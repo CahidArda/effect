@@ -163,11 +163,21 @@ function assembleCodec<S extends Schema.Constraint>(
     Schema.decodeTo(target, makeTransformation(layout, mode))
   ) as unknown as toCodec<S>
   installStructEncoder(codec.ast, target.ast, layout, mode)
+  installRecordEncoder(codec.ast, target.ast, layout, mode)
   installStructDecoder(codec.ast, target.ast, layout, mode)
   if (raw !== target || (raw.ast._tag === "Objects" && raw.ast.indexSignatures.length > 0)) {
     installDirectDecoder(codec.ast, target.ast, raw.ast, layout, mode)
   }
   return codec
+}
+
+function hasInheritedArrayIndexes(): boolean {
+  if (Array.prototype.length !== 0 || Object.getPrototypeOf(Array.prototype) !== Object.prototype) return true
+  for (const key of Object.getOwnPropertyNames(Object.prototype)) {
+    const first = key.charCodeAt(0)
+    if (first >= 48 && first <= 57 && String(Number(key)) === key && Number(key) < 0xFFFFFFFF) return true
+  }
+  return false
 }
 
 // Prove the whole graph, not just its root. The reader constructs final values
@@ -253,18 +263,10 @@ function installDirectDecoder(
       }
       const parseSource = CompilerRegistry.resolve(source).parser
       const keys = Array.from(names)
-      const inheritedIndexes = () => {
-        if (Array.prototype.length !== 0 || Object.getPrototypeOf(Array.prototype) !== Object.prototype) return true
-        for (const key of Object.getOwnPropertyNames(Object.prototype)) {
-          const first = key.charCodeAt(0)
-          if (first >= 48 && first <= 57 && String(Number(key)) === key && Number(key) < 0xFFFFFFFF) return true
-        }
-        return false
-      }
       return (input, options) => {
         if (
           options.errors === "all" || options.onExcessProperty !== undefined || options.concurrency !== undefined ||
-          keys.some((key) => key in Object.prototype) || (arrays && inheritedIndexes())
+          keys.some((key) => key in Object.prototype) || (arrays && hasInheritedArrayIndexes())
         ) {
           return ordinary(input, options)
         }
@@ -482,6 +484,220 @@ function installStructDecoder(codec: SchemaAST.AST, target: SchemaAST.AST, layou
   })
 }
 
+// Retain reads in schema order, including the second read required by a record
+// signature. Materialize an object only when assignment can expose it to user code.
+function installRecordEncoder(codec: SchemaAST.AST, target: SchemaAST.AST, layout: Layout, mode: Mode): void {
+  if (
+    mode.positional || layout._ !== "struct" || target._tag !== "Objects" ||
+    target.encoding || target.checks || target.encodingChecks || target.context ||
+    target.indexSignatures.length !== 1
+  ) return
+  const ast = SchemaAST.flip(codec)
+  CompilerRegistry.set(ast, {
+    get decodeEffect(): SchemaParser.Parser {
+      const from = ast.encoding![0].to as SchemaAST.Objects
+      const compile = (child: SchemaAST.AST) => CompilerRegistry.lazyParser(CompilerRegistry.resolve, child, "parser")
+      const ordinary = () => Interpreter.compile(ast, compile)
+      const kind = (type: SchemaAST.AST): string | undefined => {
+        if (type.encoding || type.checks || CompilerRegistry.resolve(type).compiled !== undefined) return
+        return type._tag === "String" ? "string" : type._tag === "Number" ?
+          "number" :
+          type._tag === "Boolean"
+          ? "boolean"
+          : undefined
+      }
+      const index = from.indexSignatures[0]
+      const valueKind = kind(index.type)
+      if (
+        CompilerRegistry.resolve(from).compiled !== undefined || valueKind === undefined ||
+        kind(index.parameter) !== "string" || from.propertySignatures.some((field) => kind(field.type) === undefined)
+      ) return ordinary()
+      const wireIndexes = new Map(layout.fields.map((field) => [field.name, field.index]))
+      const fields = from.propertySignatures.map((field) => ({
+        ...field,
+        wireIndex: wireIndexes.get(String(field.name))!,
+        kind: kind(field.type),
+        optional: SchemaAST.isOptional(field.type),
+        ownOnly: SchemaAST.requiresOwnProperty(field.name)
+      }))
+      const hasOptional = fields.some((field) => field.optional)
+      const writeField = structFieldWriter(layout)
+      let fallback: SchemaParser.Parser | undefined
+      type Buffers = { readonly values: Array<unknown>; extras: Array<unknown> }
+      let reusable: Buffers | undefined
+      return (input, options) => {
+        if (options.errors === "all" || options.onExcessProperty !== undefined || options.concurrency !== undefined) {
+          return (fallback ??= ordinary())(input, options)
+        }
+        if (input === InternalParser.missing) return InternalParser.missingExit
+        const fail = (issue: SchemaIssue.Issue) => Effect.fail(new SchemaIssue.Encoding(ast, issue, input, options))
+        const propertyIssue = (name: PropertyKey, issue: SchemaIssue.Issue) =>
+          fail(new SchemaIssue.Composite(from, [new SchemaIssue.Pointer([name], issue)], input, options))
+        let buffers: Buffers | undefined
+        try {
+          if (!(typeof input === "object" && input !== null && !Array.isArray(input))) {
+            return fail(new SchemaIssue.InvalidType(from, input, options))
+          }
+          const record = input as Record<PropertyKey, unknown>
+          // Dense reference slots neither quiet NaNs nor invoke inherited index
+          // setters if a getter changes Array.prototype while validation runs.
+          buffers = reusable ?? {
+            values: Array.from({ length: fields.length }, () => InternalParser.missing),
+            extras: []
+          }
+          reusable = undefined
+          const values = buffers.values
+          let keys: ReadonlyArray<string> = []
+          let extras = buffers.extras
+          let parsedFields = 0
+          let parsedKeys = 0
+          let hasExtras = false
+          let output: Record<PropertyKey, unknown> | undefined
+          const materialize = () => {
+            if (output !== undefined) return output
+            const out: Record<string, unknown> = {}
+            const retain = (name: PropertyKey, value: unknown) => {
+              if (value !== InternalParser.missing) {
+                Object.defineProperty(out, name, { value, writable: true, enumerable: true, configurable: true })
+              }
+            }
+            for (let i = 0; i < parsedFields; i++) retain(fields[i].name, values[fields[i].wireIndex])
+            for (let i = 0; i < parsedKeys; i++) {
+              if (!layout.names.has(keys[i])) retain(keys[i], extras[i])
+            }
+            return output = out
+          }
+          for (; parsedFields < fields.length; parsedFields++) {
+            const field = fields[parsedFields]
+            const hasKey = field.ownOnly ? Object.hasOwn(record, field.name) : field.name in record
+            const value = hasKey ? record[field.name] : InternalParser.missing
+            // The ordinary record parser assigns declared fields before parsing
+            // them, then removes missing values, including optional fields.
+            if (hasKey && (output !== undefined || Object.hasOwn(Object.prototype, field.name))) {
+              assignProperty(materialize(), field.name, value)
+            }
+            if (value === InternalParser.missing) {
+              if (output !== undefined) delete output[field.name]
+              if (field.optional) continue
+              return propertyIssue(field.name, new SchemaIssue.MissingKey(field.type.context?.annotations))
+            }
+            if (typeof value !== field.kind) {
+              return propertyIssue(field.name, new SchemaIssue.InvalidType(field.type, value, options))
+            }
+            values[field.wireIndex] = value
+          }
+          keys = Object.keys(record)
+          const cached = layout.extraShape
+          const shape = cached !== undefined && sameShape(cached, layout, keys) ? cached : undefined
+          const extraMask = shape?.extraMask
+          if (extras.length < keys.length) {
+            extras = buffers.extras = Array.from({ length: keys.length }, () => InternalParser.missing)
+          }
+          for (; parsedKeys < keys.length; parsedKeys++) {
+            const key = keys[parsedKeys]
+            const value = record[key]
+            if (value === InternalParser.missing) continue
+            if (typeof value !== valueKind) {
+              return propertyIssue(key, new SchemaIssue.InvalidType(index.type, value, options))
+            }
+            if (extraMask === undefined ? layout.names.has(key) : extraMask[parsedKeys] === 0) continue
+            if (output !== undefined || Object.hasOwn(Object.prototype, key)) {
+              assignProperty(materialize(), key, value)
+            }
+            extras[parsedKeys] = value
+            hasExtras = true
+          }
+          // The ordinary writer uses arrays for sorting and storing keys. If
+          // their assignments can run user code, give it the ordinary object.
+          if (output !== undefined || hasInheritedArrayIndexes()) {
+            return Effect.succeed(encodeFrame(layout, materialize(), options, mode, undefined, true))
+          }
+          return Effect.succeed(encodeStructSlots(
+            layout,
+            values,
+            options,
+            mode,
+            writeField,
+            hasOptional,
+            hasExtras ? { keys, values: extras, pairs: shape?.pairs } : undefined
+          ))
+        } catch (error) {
+          return error instanceof IssueError ? fail(error.issue) : Effect.die(error)
+        } finally {
+          if (buffers !== undefined && buffers.extras.length <= ENCODE_INDEX_SIGNATURE_CACHE_KEYS) {
+            // Only primitive, synchronous fields reach this path. No effect or
+            // result retains these slots; reentrant calls acquire other buffers.
+            buffers.values.fill(InternalParser.missing)
+            buffers.extras.fill(InternalParser.missing)
+            reusable = buffers
+          }
+        }
+      }
+    }
+  })
+}
+
+// Field values stay in wire-indexed slots; extra values retain key enumeration
+// indexes. Neither needs a parsed object before writing the frame.
+function encodeStructSlots(
+  layout: StructLayout,
+  values: ReadonlyArray<unknown>,
+  options: SchemaAST.ParseOptions,
+  mode: Mode,
+  writeField: typeof encodeStructField,
+  hasOptional: boolean,
+  extras?: {
+    readonly keys: ReadonlyArray<string>
+    readonly values: ReadonlyArray<unknown>
+    readonly pairs?: Array<ExtraPair> | undefined
+  }
+): Uint8Array<ArrayBuffer> {
+  const ctx: EncodeContext = {
+    validated: true,
+    options,
+    positional: false,
+    indexSignatures: undefined,
+    extraShape: undefined,
+    intern: undefined,
+    dict: undefined
+  }
+  const w = pooledWriter ?? new Writer()
+  const pooled = w === pooledWriter
+  if (pooled) pooledWriter = undefined
+  const savedPath = issuePathLen
+  const savedPathStart = issuePathStart
+  issuePathStart = savedPath
+  try {
+    w.reset()
+    issuePathLen = issuePathStart
+    w.beginSized()
+    w.byte(mode.envelope)
+    if (extras !== undefined) {
+      w.uvarint(0)
+      const mark = w.beginSized()
+      encodeExtraPairs(ctx, extras.pairs ?? extraPairsForKeys(ctx, layout, extras.keys), extras.values, w)
+      w.endSized(mark)
+    }
+    if (hasOptional) {
+      for (let i = 0; i < layout.fields.length; i++) {
+        const value = values[i]
+        if (value !== InternalParser.missing) writeField(ctx, layout.fields[i], value, w)
+      }
+    } else {
+      for (let i = 0; i < layout.fields.length; i++) {
+        writeField(ctx, layout.fields[i], values[i], w)
+      }
+    }
+    w.endSized(0)
+    return w.out()
+  } finally {
+    w.abort()
+    issuePathLen = savedPath
+    issuePathStart = savedPathStart
+    if (pooled) pooledWriter = w
+  }
+}
+
 // Keep schema execution order independent of wire order. Child parsers retain
 // their ordinary semantics; no bytes are written until every field succeeds.
 function installStructEncoder(codec: SchemaAST.AST, target: SchemaAST.AST, layout: Layout, mode: Mode): void {
@@ -528,58 +744,13 @@ function installStructEncoder(codec: SchemaAST.AST, target: SchemaAST.AST, layou
       })
       const fail = (input: unknown, options: SchemaAST.ParseOptions, issue: SchemaIssue.Issue) =>
         Effect.fail(new SchemaIssue.Encoding(ast, issue, input, options))
-      const canFailWriting = layout.fields.some((field) =>
-        field.layout._ !== "string" && field.layout._ !== "number" && field.layout._ !== "bool"
-      )
-      // Validated primitive payloads cannot produce a binary validation issue.
-      const writeField: typeof encodeStructField = canFailWriting
-        ? (ctx, field, value, writer) => {
-          issuePath[issuePathLen++] = field.name
-          encodeStructField(ctx, field, value, writer)
-          issuePathLen--
-        }
-        : encodeStructField
+      const writeField = structFieldWriter(layout)
       const hasOptional = fields.some((field) => field.optional)
       const write = (values: Array<unknown>, input: unknown, options: SchemaAST.ParseOptions) => {
-        const ctx: EncodeContext = {
-          validated: true,
-          options,
-          positional: false,
-          indexSignatures: undefined,
-          extraShape: undefined,
-          intern: undefined,
-          dict: undefined
-        }
-        const w = pooledWriter ?? new Writer()
-        const pooled = w === pooledWriter
-        if (pooled) pooledWriter = undefined
-        const savedPath = issuePathLen
-        const savedPathStart = issuePathStart
-        issuePathStart = savedPath
         try {
-          w.reset()
-          issuePathLen = issuePathStart
-          w.beginSized()
-          w.byte(mode.envelope)
-          if (hasOptional) {
-            for (let i = 0; i < layout.fields.length; i++) {
-              const value = values[i]
-              if (value !== InternalParser.missing) writeField(ctx, layout.fields[i], value, w)
-            }
-          } else {
-            for (let i = 0; i < layout.fields.length; i++) {
-              writeField(ctx, layout.fields[i], values[i], w)
-            }
-          }
-          w.endSized(0)
-          return Effect.succeed(w.out())
+          return Effect.succeed(encodeStructSlots(layout, values, options, mode, writeField, hasOptional))
         } catch (error) {
           return error instanceof IssueError ? fail(input, options, error.issue) : Effect.die(error)
-        } finally {
-          w.abort()
-          issuePathLen = savedPath
-          issuePathStart = savedPathStart
-          if (pooled) pooledWriter = w
         }
       }
       const propertyIssue = (
@@ -3858,7 +4029,7 @@ function encodeReason(ctx: EncodeContext, layout: ReasonLayout, value: unknown, 
 
 // `keyBytes` stays undefined while every key is ASCII, where code unit order
 // and length already match raw UTF-8.
-type ExtraPair = [key: string, signature: ExtraSignature, keyBytes: Uint8Array | undefined]
+type ExtraPair = [key: string, signature: ExtraSignature, keyBytes: Uint8Array | undefined, inputIndex: number]
 
 function isAscii(key: string): boolean {
   for (let i = 0; i < key.length; i++) {
@@ -3871,6 +4042,7 @@ interface ExtraShape {
   readonly layout: StructLayout
   readonly keys: ReadonlyArray<string>
   readonly pairs: Array<ExtraPair>
+  readonly extraMask: Uint8Array | undefined
 }
 
 function sameShape(shape: ExtraShape, layout: StructLayout, keys: ReadonlyArray<string>): boolean {
@@ -3893,7 +4065,10 @@ function canCacheExtraShape(layout: StructLayout, keys: ReadonlyArray<string>): 
 
 // Sort extra keys by raw UTF-8 for deterministic output.
 function extraPairs(ctx: EncodeContext, layout: StructLayout, obj: Record<string, unknown>): Array<ExtraPair> {
-  const keys = Object.keys(obj)
+  return extraPairsForKeys(ctx, layout, Object.keys(obj))
+}
+
+function extraPairsForKeys(ctx: EncodeContext, layout: StructLayout, keys: ReadonlyArray<string>): Array<ExtraPair> {
   const cached = layout.extraShape
   if (cached !== undefined && sameShape(cached, layout, keys)) return cached.pairs
   const persistent = canCacheExtraShape(layout, keys)
@@ -3902,13 +4077,16 @@ function extraPairs(ctx: EncodeContext, layout: StructLayout, obj: Record<string
   const named = layout.names
   const every = layout.extraAll
   const pairs: Array<ExtraPair> = []
+  const extraMask = persistent ? new Uint8Array(keys.length) : undefined
   let ascii = true
-  for (const key of keys) {
+  for (let index = 0; index < keys.length; index++) {
+    const key = keys[index]
     if (named.has(key)) continue
     const signature = every ?? (ctx.indexSignatures ??= new IndexSignatureCache(ctx.options)).find(layout, key)
     if (signature === undefined) continue
     if (ascii && !isAscii(key)) ascii = false
-    pairs.push([key, signature, undefined])
+    pairs.push([key, signature, undefined, index])
+    if (extraMask !== undefined) extraMask[index] = 1
   }
   if (ascii) {
     pairs.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)
@@ -3919,7 +4097,7 @@ function extraPairs(ctx: EncodeContext, layout: StructLayout, obj: Record<string
   if (persistent) {
     for (const pair of pairs) pair[2] ??= utf8Encode.encode(pair[0])
   }
-  const next = { layout, keys, pairs }
+  const next = { layout, keys, pairs, extraMask }
   if (persistent) layout.extraShape = next
   else ctx.extraShape = next
   return pairs
@@ -3928,13 +4106,15 @@ function extraPairs(ctx: EncodeContext, layout: StructLayout, obj: Record<string
 function encodeExtraPairs(
   ctx: EncodeContext,
   pairs: Array<ExtraPair>,
-  obj: Record<string, unknown>,
+  obj: Record<string, unknown> | ReadonlyArray<unknown>,
   w: Writer,
   keys?: InternWrite | undefined
 ) {
-  for (const [key, signature, keyBytes] of pairs) {
+  const slots = Array.isArray(obj) ? obj : undefined
+  for (const [key, signature, keyBytes, index] of pairs) {
     const keyLength = keyBytes === undefined ? key.length : keyBytes.length
-    const value = obj[key]
+    const value = slots === undefined ? (obj as Record<string, unknown>)[key] : slots[index]
+    if (slots !== undefined && value === InternalParser.missing) continue
     const wire = valueWireCode(signature.layout, value, ctx.options, ctx.validated)
     const kind = wire % FIELD_WIRE_FACTOR
     if (keys === undefined) {
@@ -4017,6 +4197,18 @@ function encodeWirePayload(ctx: EncodeContext, layout: Layout, value: unknown, w
     default:
       encodeSized(ctx, layout, value, w)
   }
+}
+
+function structFieldWriter(layout: StructLayout): typeof encodeStructField {
+  return layout.fields.some((field) =>
+      field.layout._ !== "string" && field.layout._ !== "number" && field.layout._ !== "bool"
+    )
+    ? (ctx, field, value, writer) => {
+      issuePath[issuePathLen++] = field.name
+      encodeStructField(ctx, field, value, writer)
+      issuePathLen--
+    }
+    : encodeStructField
 }
 
 function encodeStructField(ctx: EncodeContext, field: Field, value: unknown, w: Writer) {

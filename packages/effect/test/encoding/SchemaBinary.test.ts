@@ -3012,6 +3012,244 @@ describe("SchemaBinary", () => {
   })
 
   describe("compiled records and recursive decoding", () => {
+    it("encodes records without enumerating a copied object", () => {
+      const schema = Schema.StructWithRest(Schema.Struct({ z: Schema.Number, a: Schema.Number }), [
+        Schema.Record(Schema.String, Schema.Number)
+      ])
+      const input = { z: 1, a: 2, extra: 3 }
+      const expected = SchemaBinary.encodeUnknownSync(schema)(input).slice()
+      const codec = SchemaBinary.toCodec(schema)
+      const encode = Schema.encodeUnknownSync(codec)
+      encode(input)
+      const spy = vi.spyOn(Object, "keys")
+      try {
+        const bytes = encode(input).slice()
+        const calls = spy.mock.calls.slice()
+        spy.mockRestore()
+        assert.deepStrictEqual(bytes, expected)
+        assert.strictEqual(calls.length, 1)
+        assert.strictEqual(calls[0][0], input)
+      } finally {
+        spy.mockRestore()
+      }
+    })
+
+    it("retains first field reads and writes extra values in canonical order", () => {
+      const schema = Schema.StructWithRest(Schema.Struct({ n: Schema.Number }), [
+        Schema.Record(Schema.String, Schema.Number)
+      ])
+      const codec = SchemaBinary.toCodec(schema)
+      const trace: Array<string> = []
+      let reads = 0
+      const input = {
+        get n() {
+          trace.push("n")
+          return ++reads
+        },
+        get z() {
+          trace.push("z")
+          return 4
+        },
+        get a() {
+          trace.push("a")
+          return 3
+        }
+      }
+      const bytes = Schema.encodeUnknownSync(codec)(input).slice()
+      assert.deepStrictEqual(trace, ["n", "n", "z", "a"])
+      assert.deepStrictEqual(bytes, SchemaBinary.encodeUnknownSync(schema)({ n: 1, z: 4, a: 3 }))
+      const encode = Schema.encodeUnknownSync(codec)
+      for (const extra of [1, InternalParser.missing, 2]) {
+        const input = { n: 1, z: extra, "é": 2, "😀": 3, "10": 4, "2": 5 }
+        const expected = extra === InternalParser.missing
+          ? { n: 1, "é": 2, "😀": 3, "10": 4, "2": 5 }
+          : input
+        assert.deepStrictEqual(encode(input).slice(), SchemaBinary.encodeUnknownSync(schema)(expected))
+      }
+      assert.deepStrictEqual(
+        encode({ n: 1, absent: InternalParser.missing }).slice(),
+        SchemaBinary.encodeUnknownSync(schema)({ n: 1 })
+      )
+    })
+
+    it("keeps record slots separate during reentrant encoding and clears them after failure", () => {
+      const schema = Schema.StructWithRest(Schema.Struct({ a: Schema.Number, b: Schema.optionalKey(Schema.Number) }), [
+        Schema.Record(Schema.String, Schema.Number)
+      ])
+      const codec = SchemaBinary.toCodec(schema)
+      const encode = Schema.encodeUnknownSync(codec)
+      const reference = SchemaBinary.encodeUnknownSync(schema)
+      let nested: Uint8Array | undefined
+      const input = {
+        a: 1,
+        get b() {
+          nested = encode({ a: 10, b: 20, inner: 30 }).slice()
+          return 2
+        },
+        outer: 3
+      }
+      const outer = encode(input).slice()
+      assert.deepStrictEqual(outer, reference({ a: 1, b: 2, outer: 3 }))
+      assert.deepStrictEqual(nested, reference({ a: 10, b: 20, inner: 30 }))
+      encode({ a: 1, b: 2, outer: 3 })
+      const cached = encode({
+        a: 1,
+        b: 2,
+        get outer() {
+          nested = encode({ a: 40, different: 50 }).slice()
+          return 3
+        }
+      }).slice()
+      assert.deepStrictEqual(cached, reference({ a: 1, b: 2, outer: 3 }))
+      assert.deepStrictEqual(nested, reference({ a: 40, different: 50 }))
+      assert.throws(() => encode({ a: 1, b: 2, extra: "wrong" }))
+      assert.deepStrictEqual(encode({ a: 4 }).slice(), reference({ a: 4 }))
+      assert.deepStrictEqual(encode({ a: 5, extra: InternalParser.missing }).slice(), reference({ a: 5 }))
+      for (const count of [511, 512, 1024]) {
+        const value = { a: 6, ...Object.fromEntries(Array.from({ length: count }, (_, i) => [`extra${i}`, i])) }
+        assert.deepStrictEqual(encode(value).slice(), reference(value))
+        assert.deepStrictEqual(encode({ a: 7 }).slice(), reference({ a: 7 }))
+      }
+    })
+
+    it.effect("materializes only the parsed prefix and retains setter mutations without replaying getters", () =>
+      Effect.gen(function*() {
+        const key = "__binary_encoder_setter__"
+        const schema = Schema.StructWithRest(Schema.Struct({ n: Schema.Number }), [
+          Schema.Record(Schema.String, Schema.Number)
+        ])
+        const codec = SchemaBinary.toCodec(schema)
+        const ast = SchemaAST.flip(codec.ast)
+        const compiled = CompilerRegistry.resolve(ast).decodeEffect
+        const ordinary = Interpreter.compile(ast, (child) => CompilerRegistry.resolve(child).parser)
+        const run = Effect.fnUntraced(function*(parser: SchemaParser.Parser) {
+          let reads = 0
+          const seen: Array<unknown> = []
+          const input = {
+            get n() {
+              // oxlint-disable-next-line no-extend-native -- observe the parsed prefix; restored in finally
+              Object.defineProperty(Object.prototype, key, {
+                configurable: true,
+                set() {
+                  seen.push({ keys: Object.keys(this), n: this.n })
+                  this.n = 99
+                  this.injected = 7
+                }
+              })
+              return ++reads
+            },
+            [key]: 2
+          }
+          try {
+            const bytes = yield* parser(input, {})
+            return { bytes: (bytes as Uint8Array).slice(), reads, seen }
+          } finally {
+            Reflect.deleteProperty(Object.prototype, key)
+          }
+        })
+        const result = yield* run(compiled)
+        assert.deepStrictEqual(result, yield* run(ordinary))
+        assert.strictEqual(result.reads, 2)
+        assert.deepStrictEqual(result.seen, [{ keys: ["n"], n: 1 }])
+        assert.deepStrictEqual(Schema.decodeUnknownSync(codec)(result.bytes), { n: 99, injected: 7 })
+      }))
+
+    it.effect("preserves declared-field assignments before validation and deletes missing optional fields", () =>
+      Effect.gen(function*() {
+        const key = "__binary_optional_assignment__"
+        const schema = Schema.StructWithRest(
+          Schema.Struct({ n: Schema.Number, [key]: Schema.optionalKey(Schema.Number) }),
+          [
+            Schema.Record(Schema.String, Schema.Number)
+          ]
+        )
+        const ast = SchemaAST.flip(SchemaBinary.toCodec(schema).ast)
+        const compiled = CompilerRegistry.resolve(ast).decodeEffect
+        const ordinary = Interpreter.compile(ast, (child) => CompilerRegistry.resolve(child).parser)
+        const run = Effect.fnUntraced(function*(parser: SchemaParser.Parser, input: object, inject: boolean) {
+          const seen: Array<unknown> = []
+          if (!inject) {
+            // oxlint-disable-next-line no-extend-native -- observe assignment before validation; restored in finally
+            Object.defineProperty(Object.prototype, key, {
+              configurable: true,
+              set(value) {
+                seen.push(value)
+              }
+            })
+          }
+          // oxlint-disable-next-line no-extend-native -- inject a later optional property; restored in finally
+          Object.defineProperty(Object.prototype, "n", {
+            configurable: true,
+            set(value) {
+              Object.defineProperty(this, "n", { value, writable: true, enumerable: true, configurable: true })
+              if (inject) {
+                Object.defineProperty(this, key, { value: 99, writable: true, enumerable: true, configurable: true })
+              }
+            }
+          })
+          try {
+            const result = yield* Effect.exit(parser(input, {}))
+            return {
+              result: Exit.isSuccess(result) ? Exit.succeed((result.value as Uint8Array).slice()) : result,
+              seen
+            }
+          } finally {
+            Reflect.deleteProperty(Object.prototype, key)
+            Reflect.deleteProperty(Object.prototype, "n")
+          }
+        })
+        for (
+          const input of [{ n: 1 }, { n: 1, [key]: 2 }, { n: 1, [key]: "wrong" }, {
+            n: 1,
+            [key]: InternalParser.missing
+          }]
+        ) {
+          for (const inject of [false, true]) {
+            assert.deepStrictEqual(yield* run(compiled, input, inject), yield* run(ordinary, input, inject))
+          }
+        }
+      }))
+
+    it.effect("does not expose retained slots to array setters installed by input getters", () =>
+      Effect.gen(function*() {
+        const schema = Schema.StructWithRest(Schema.Struct({ n: Schema.Number }), [
+          Schema.Record(Schema.String, Schema.Number)
+        ])
+        const codec = SchemaBinary.toCodec(schema)
+        const ast = SchemaAST.flip(codec.ast)
+        const compiled = CompilerRegistry.resolve(ast).decodeEffect
+        const ordinary = Interpreter.compile(ast, (child) => CompilerRegistry.resolve(child).parser)
+        const run = Effect.fnUntraced(function*(parser: SchemaParser.Parser) {
+          const length = Array.prototype.length
+          let calls = 0
+          let reads = 0
+          const input = {
+            get n() {
+              reads++
+              // oxlint-disable-next-line no-extend-native -- observe slot writes; restored in finally
+              Object.defineProperty(Array.prototype, "0", {
+                configurable: true,
+                set(value) {
+                  if (typeof value === "number") calls++
+                  Object.defineProperty(this, "0", { value, writable: true, configurable: true, enumerable: true })
+                }
+              })
+              return 1
+            },
+            extra: 2
+          }
+          try {
+            const bytes = yield* parser(input, {})
+            return { bytes: (bytes as Uint8Array).slice(), calls, reads }
+          } finally {
+            Reflect.deleteProperty(Array.prototype, "0")
+            // oxlint-disable-next-line no-extend-native -- restore the prototype after the test
+            Array.prototype.length = length
+          }
+        })
+        assert.deepStrictEqual(yield* run(compiled), yield* run(ordinary))
+      }))
+
     it("decodes eligible records without enumerating an intermediate record", () => {
       const schema = Schema.StructWithRest(Schema.Struct({ z: Schema.Number, a: Schema.Number }), [
         Schema.Record(Schema.String, Schema.Number)
@@ -3144,6 +3382,9 @@ describe("SchemaBinary", () => {
         for (
           const schema of [
             Schema.Record(Schema.String, Schema.Number),
+            Schema.StructWithRest(Schema.Struct({ n: Schema.optionalKey(Schema.Number) }), [
+              Schema.Record(Schema.String, Schema.Number)
+            ]),
             Schema.StructWithRest(Schema.Struct({ n: Schema.Number }), [Schema.Record(Schema.String, Schema.Number)]),
             Schema.StructWithRest(Schema.Struct({ text: Schema.String }), [Schema.Record(Schema.String, Schema.Number)])
           ]
