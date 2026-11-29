@@ -180,6 +180,47 @@ function hasInheritedArrayIndexes(): boolean {
   return false
 }
 
+// The reader strategy varies, but source validation, fallback and issue wrapping
+// belong to the complete codec in every specialized decoder.
+function makeBinaryDecoder(
+  ast: SchemaAST.AST,
+  parseSource: SchemaParser.Parser,
+  ordinary: SchemaParser.Parser,
+  shouldUseOrdinary: () => boolean,
+  read: (bytes: Uint8Array, options: SchemaAST.ParseOptions) => Effect.Effect<unknown, SchemaIssue.Issue, unknown>
+): SchemaParser.Parser {
+  const decode = (bytes: unknown, input: unknown, options: SchemaAST.ParseOptions) => {
+    if (bytes === InternalParser.missing) return InternalParser.missingExit
+    try {
+      return read(bytes as Uint8Array, options)
+    } catch (error) {
+      if (error === directDecodeFallback) return ordinary(input, options)
+      return error instanceof IssueError
+        ? Effect.fail(new SchemaIssue.Encoding(ast, error.issue, input, options))
+        : Effect.die(error)
+    }
+  }
+  return (input, options) => {
+    if (
+      options.errors === "all" || options.onExcessProperty !== undefined || options.concurrency !== undefined ||
+      shouldUseOrdinary()
+    ) return ordinary(input, options)
+    if (input === InternalParser.missing) return InternalParser.missingExit
+    const result = parseSource(input, options)
+    if (effectIsExit(result) && result._tag === "Success") {
+      return decode(
+        InternalParser.isSameExit(result) ? input : (result as InternalParser.Success<unknown>)[InternalParser.args],
+        input,
+        options
+      )
+    }
+    return Effect.flatMapEager(
+      Interpreter.wrapEncoding(ast, input, options, result),
+      (bytes) => decode(bytes, input, options)
+    )
+  }
+}
+
 // Prove the whole graph, not just its root. The reader constructs final values
 // only when its validation covers every field and index signature.
 function installDirectDecoder(
@@ -263,35 +304,13 @@ function installDirectDecoder(
       }
       const parseSource = CompilerRegistry.resolve(source).parser
       const keys = Array.from(names)
-      return (input, options) => {
-        if (
-          options.errors === "all" || options.onExcessProperty !== undefined || options.concurrency !== undefined ||
-          keys.some((key) => key in Object.prototype) || (arrays && hasInheritedArrayIndexes())
-        ) {
-          return ordinary(input, options)
-        }
-        if (input === InternalParser.missing) return InternalParser.missingExit
-        const decode = (value: unknown) => {
-          if (value === InternalParser.missing) return InternalParser.missingExit
-          try {
-            return Effect.succeed(
-              decodeOneShot(layout, value as Uint8Array, options, mode, undefined, undefined, templates)
-            )
-          } catch (error) {
-            if (error === directDecodeFallback) return ordinary(input, options)
-            return error instanceof IssueError
-              ? Effect.fail(new SchemaIssue.Encoding(codec, error.issue, input, options))
-              : Effect.die(error)
-          }
-        }
-        const result = parseSource(input, options)
-        if (effectIsExit(result) && result._tag === "Success") {
-          return decode(
-            InternalParser.isSameExit(result) ? input : (result as InternalParser.Success<unknown>)[InternalParser.args]
-          )
-        }
-        return Effect.flatMapEager(Interpreter.wrapEncoding(codec, input, options, result), decode)
-      }
+      return makeBinaryDecoder(
+        codec,
+        parseSource,
+        ordinary,
+        () => keys.some((key) => key in Object.prototype) || (arrays && hasInheritedArrayIndexes()),
+        (bytes, options) => Effect.succeed(decodeOneShot(layout, bytes, options, mode, undefined, undefined, templates))
+      )
     }
   })
 }
@@ -439,47 +458,25 @@ function installStructDecoder(codec: SchemaAST.AST, target: SchemaAST.AST, layou
       // Prepare keys in schema order and let the reader fill a fresh final object.
       const direct = fields.every((field) => field.kind !== undefined && !SchemaAST.isOptional(field.type))
       const template = direct ? Object.fromEntries(fields.map((field) => [field.name, undefined])) : undefined
-      const decode = (bytes: unknown, original: unknown, options: SchemaAST.ParseOptions) => {
-        if (bytes === InternalParser.missing) return InternalParser.missingExit
-        try {
+      return makeBinaryDecoder(
+        ast,
+        parseSource,
+        ordinary,
+        // The ordinary reader's assignments may invoke inherited setters.
+        () => fields.some((field) => field.name in Object.prototype),
+        (bytes, options) => {
           if (direct) {
             const out = { ...template }
-            decodeOneShot(layout, bytes as Uint8Array, options, mode, out)
+            decodeOneShot(layout, bytes, options, mode, out)
             return Effect.succeed(out)
           }
           const values = new Array<unknown>(fields.length).fill(InternalParser.missing)
           // Preserve wire insertion order whenever the raw object can be observed.
           const order: Array<Field> | undefined = options.reportInput || hasOptional ? [] : undefined
-          decodeOneShot(layout, bytes as Uint8Array, options, mode, values, order)
+          decodeOneShot(layout, bytes, options, mode, values, order)
           return loop({ values, order: order ?? layout.fields }, options, {}, 0)
-        } catch (error) {
-          return error instanceof IssueError
-            ? Effect.fail(new SchemaIssue.Encoding(ast, error.issue, original, options))
-            : Effect.die(error)
         }
-      }
-      return (input, options) => {
-        if (options.errors === "all" || options.onExcessProperty !== undefined || options.concurrency !== undefined) {
-          return ordinary(input, options)
-        }
-        // The ordinary reader's assignments may invoke inherited setters.
-        if (fields.some((field) => field.name in Object.prototype)) return ordinary(input, options)
-        if (input === InternalParser.missing) return InternalParser.missingExit
-        const sourceResult = parseSource(input, options)
-        if (effectIsExit(sourceResult) && sourceResult._tag === "Success") {
-          return decode(
-            InternalParser.isSameExit(sourceResult) ?
-              input :
-              (sourceResult as InternalParser.Success<unknown>)[InternalParser.args],
-            input,
-            options
-          )
-        }
-        return Effect.flatMapEager(
-          Interpreter.wrapEncoding(ast, input, options, sourceResult),
-          (bytes) => decode(bytes, input, options)
-        )
-      }
+      )
     }
   })
 }
@@ -521,7 +518,7 @@ function installRecordEncoder(codec: SchemaAST.AST, target: SchemaAST.AST, layou
         ownOnly: SchemaAST.requiresOwnProperty(field.name)
       }))
       const hasOptional = fields.some((field) => field.optional)
-      const writeField = structFieldWriter(layout)
+      const encodeSlots = makeStructSlotEncoder(layout, mode, hasOptional)
       let fallback: SchemaParser.Parser | undefined
       type Buffers = { readonly values: Array<unknown>; extras: Array<unknown> }
       let reusable: Buffers | undefined
@@ -612,13 +609,9 @@ function installRecordEncoder(codec: SchemaAST.AST, target: SchemaAST.AST, layou
           if (output !== undefined || hasInheritedArrayIndexes()) {
             return Effect.succeed(encodeFrame(layout, materialize(), options, mode, undefined, true))
           }
-          return Effect.succeed(encodeStructSlots(
-            layout,
+          return Effect.succeed(encodeSlots(
             values,
             options,
-            mode,
-            writeField,
-            hasOptional,
             hasExtras ? { keys, values: extras, pairs: shape?.pairs } : undefined
           ))
         } catch (error) {
@@ -639,37 +632,18 @@ function installRecordEncoder(codec: SchemaAST.AST, target: SchemaAST.AST, layou
 
 // Field values stay in wire-indexed slots; extra values retain key enumeration
 // indexes. Neither needs a parsed object before writing the frame.
-function encodeStructSlots(
+function makeStructSlotEncoder(
   layout: StructLayout,
-  values: ReadonlyArray<unknown>,
-  options: SchemaAST.ParseOptions,
   mode: Mode,
-  writeField: typeof encodeStructField,
-  hasOptional: boolean,
-  extras?: {
+  hasOptional: boolean
+) {
+  type Extras = {
     readonly keys: ReadonlyArray<string>
     readonly values: ReadonlyArray<unknown>
     readonly pairs?: Array<ExtraPair> | undefined
   }
-): Uint8Array<ArrayBuffer> {
-  const ctx: EncodeContext = {
-    validated: true,
-    options,
-    positional: false,
-    indexSignatures: undefined,
-    extraShape: undefined,
-    intern: undefined,
-    dict: undefined
-  }
-  const w = pooledWriter ?? new Writer()
-  const pooled = w === pooledWriter
-  if (pooled) pooledWriter = undefined
-  const savedPath = issuePathLen
-  const savedPathStart = issuePathStart
-  issuePathStart = savedPath
-  try {
-    w.reset()
-    issuePathLen = issuePathStart
+  const writeField = structFieldWriter(layout)
+  const write: FrameWriter<ReadonlyArray<unknown>, Extras> = (ctx, _layout, values, mode, w, extras) => {
     w.beginSized()
     w.byte(mode.envelope)
     if (extras !== undefined) {
@@ -689,13 +663,9 @@ function encodeStructSlots(
       }
     }
     w.endSized(0)
-    return w.out()
-  } finally {
-    w.abort()
-    issuePathLen = savedPath
-    issuePathStart = savedPathStart
-    if (pooled) pooledWriter = w
   }
+  return (values: ReadonlyArray<unknown>, options: SchemaAST.ParseOptions, extras?: Extras) =>
+    runFrames(layout, values, undefined, options, mode, undefined, true, write, extras)
 }
 
 // Keep schema execution order independent of wire order. Child parsers retain
@@ -744,11 +714,11 @@ function installStructEncoder(codec: SchemaAST.AST, target: SchemaAST.AST, layou
       })
       const fail = (input: unknown, options: SchemaAST.ParseOptions, issue: SchemaIssue.Issue) =>
         Effect.fail(new SchemaIssue.Encoding(ast, issue, input, options))
-      const writeField = structFieldWriter(layout)
       const hasOptional = fields.some((field) => field.optional)
+      const encodeSlots = makeStructSlotEncoder(layout, mode, hasOptional)
       const write = (values: Array<unknown>, input: unknown, options: SchemaAST.ParseOptions) => {
         try {
-          return Effect.succeed(encodeStructSlots(layout, values, options, mode, writeField, hasOptional))
+          return Effect.succeed(encodeSlots(values, options))
         } catch (error) {
           return error instanceof IssueError ? fail(input, options, error.issue) : Effect.die(error)
         }
@@ -5095,18 +5065,27 @@ function writeFrame(ctx: EncodeContext, layout: Layout, value: unknown, mode: Mo
   w.endSized(mark)
 }
 
-// One context and one writer across a batch, so the caches built for the
-// first frame serve the rest and the frames need no second pass to join. The
-// single-value and batch entry points share this wrapper: the pooled-writer
-// protocol (checkout, reset, abort, restore) must not drift between them.
-function runFrames(
+type FrameWriter<A, Extra> = (
+  ctx: EncodeContext,
   layout: Layout,
-  value: unknown,
-  values: ReadonlyArray<unknown> | undefined,
+  value: A,
+  mode: Mode,
+  writer: Writer,
+  extra: Extra | undefined
+) => void
+
+// Ordinary and specialized encoders share writer ownership and error paths.
+// A batch keeps one context and commits or rolls back its dictionary together.
+function runFrames<A, Extra = never>(
+  layout: Layout,
+  value: A,
+  values: ReadonlyArray<A> | undefined,
   options: SchemaAST.ParseOptions,
   mode: Mode,
   dict: DictWrite | undefined,
-  validated = false
+  validated = false,
+  write: FrameWriter<A, Extra> = writeFrame,
+  extra?: Extra
 ): Uint8Array<ArrayBuffer> {
   const ctx: EncodeContext = {
     validated,
@@ -5130,11 +5109,11 @@ function runFrames(
   try {
     if (values === undefined) {
       issuePathLen = issuePathStart
-      writeFrame(ctx, layout, value, mode, w)
+      write(ctx, layout, value, mode, w, extra)
     } else {
       for (let i = 0; i < values.length; i++) {
         issuePathLen = issuePathStart
-        writeFrame(ctx, layout, values[i], mode, w)
+        write(ctx, layout, values[i], mode, w, extra)
       }
     }
     const out = w.out()
