@@ -15,6 +15,106 @@
       "name": "schema-binary",
       "fixtures": [
         {
+          "file": "suites/schema-binary/fixtures/specialization.ts",
+          "defaults": {
+            "tier": 1,
+            "implementation": "effect",
+            "astTags": [
+              "Objects",
+              "Number",
+              "String",
+              "Declaration"
+            ],
+            "path": "valid",
+            "family": "specialization-setup"
+          },
+          "cases": [
+            {
+              "name": "ordinary-first-after-binary",
+              "export": "ordinaryFirstAfterBinary",
+              "scenario": "ordinary-first-after-binary",
+              "operation": "decode",
+              "size": 2
+            },
+            {
+              "name": "small-codec-construction",
+              "export": "codecConstruction",
+              "scenario": "binary-small-codec-construction",
+              "operation": "construct",
+              "size": 2
+            }
+          ]
+        },
+        {
+          "file": "suites/schema-binary/fixtures/specialization-aot.ts",
+          "defaults": {
+            "tier": 1,
+            "implementation": "effect",
+            "astTags": [
+              "Objects",
+              "Number",
+              "String",
+              "Declaration"
+            ],
+            "path": "valid",
+            "family": "specialization-controls"
+          },
+          "cases": [
+            {
+              "name": "aot-parent-encode",
+              "export": "aotParent",
+              "scenario": "binary-aot-parent-encode",
+              "operation": "encode",
+              "size": 2
+            }
+          ]
+        },
+        {
+          "file": "suites/schema-binary/fixtures/specialization.ts",
+          "defaults": {
+            "tier": 1,
+            "implementation": "effect",
+            "astTags": [
+              "Objects",
+              "Number",
+              "String",
+              "Declaration"
+            ],
+            "path": "valid",
+            "family": "specialization-controls"
+          },
+          "cases": [
+            {
+              "name": "ordinary-small-after-binary",
+              "export": "ordinarySmall",
+              "scenario": "ordinary-small-after-binary",
+              "operation": "decode",
+              "size": 2
+            },
+            {
+              "name": "ordinary-wide-after-binary",
+              "export": "ordinaryWide",
+              "scenario": "ordinary-wide-after-binary",
+              "operation": "decode",
+              "size": 32
+            },
+            {
+              "name": "checked-after-binary",
+              "export": "checked",
+              "scenario": "checked-after-binary",
+              "operation": "encode",
+              "size": 1
+            },
+            {
+              "name": "jit-parent-encode",
+              "export": "jitParent",
+              "scenario": "binary-jit-parent-encode",
+              "operation": "encode",
+              "size": 2
+            }
+          ]
+        },
+        {
           "file": "suites/schema-binary/fixtures/arrays.ts",
           "defaults": {
             "tier": 1,

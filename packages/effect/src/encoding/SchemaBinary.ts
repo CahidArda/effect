@@ -25,7 +25,11 @@ import * as Exit from "../Exit.ts"
 import { dual, memoize } from "../Function.ts"
 import * as HashMap from "../HashMap.ts"
 import * as HashSet from "../HashSet.ts"
+import { effectIsExit } from "../internal/effect.ts"
 import { assignProperty } from "../internal/record.ts"
+import * as CompilerRegistry from "../internal/schema/compilerRegistry.ts"
+import * as Interpreter from "../internal/schema/interpreter.ts"
+import * as InternalParser from "../internal/schema/parser.ts"
 import { getStackTraceLimit, setStackTraceLimit } from "../internal/stackTraceLimit.ts"
 import * as Utf8 from "../internal/utf8.ts"
 import * as Option from "../Option.ts"
@@ -154,9 +158,245 @@ function assembleCodec<S extends Schema.Constraint>(
   layout: Layout,
   mode: Mode
 ): toCodec<S> {
-  return (Schema.Uint8Array as Schema.instanceOf<Uint8Array<ArrayBuffer>>).pipe(
+  const codec = (Schema.Uint8Array as Schema.instanceOf<Uint8Array<ArrayBuffer>>).pipe(
     Schema.decodeTo(target, makeTransformation(layout, mode))
   ) as unknown as toCodec<S>
+  installStructEncoder(codec.ast, target.ast, layout, mode)
+  return codec
+}
+
+// Keep schema execution order independent of wire order. Child parsers retain
+// their ordinary semantics; no bytes are written until every field succeeds.
+function installStructEncoder(codec: SchemaAST.AST, target: SchemaAST.AST, layout: Layout, mode: Mode): void {
+  if (
+    mode.positional || layout._ !== "struct" || target._tag !== "Objects" ||
+    target.encoding || target.checks || target.encodingChecks || target.context ||
+    target.indexSignatures.length || target.propertySignatures.length === 0
+  ) return
+  const ast = SchemaAST.flip(codec)
+  CompilerRegistry.set(ast, {
+    get decodeEffect(): SchemaParser.Parser {
+      const from = ast.encoding![0].to as SchemaAST.Objects
+      let fallback: SchemaParser.Parser | undefined
+      const ordinary: SchemaParser.Parser = (input, options) =>
+        (fallback ??= Interpreter.compile(
+          ast,
+          (child) => CompilerRegistry.lazyParser(CompilerRegistry.resolve, child, "parser")
+        ))(input, options)
+      if (
+        CompilerRegistry.resolve(from).compiled !== undefined ||
+        from.propertySignatures.some(({ type }) => CompilerRegistry.resolve(type).compiled !== undefined)
+      ) return ordinary
+      const wireIndexes = new Map(layout.fields.map((field) => [field.name, field.index]))
+      const fields = from.propertySignatures.map(({ name, type }) => {
+        const entry = CompilerRegistry.resolve(type)
+        const plain = entry.compiled === undefined && !type.encoding && !type.checks
+        return {
+          name,
+          type,
+          wireIndex: wireIndexes.get(String(name))!,
+          ownOnly: SchemaAST.requiresOwnProperty(name),
+          optional: SchemaAST.isOptional(type),
+          kind: plain
+            ? type._tag === "String"
+              ? "string"
+              : type._tag === "Number"
+              ? "number"
+              : type._tag === "Boolean"
+              ? "boolean"
+              : undefined
+            : undefined,
+          parser: CompilerRegistry.lazyParser(() => entry, type, "parser")
+        }
+      })
+      const fail = (input: unknown, options: SchemaAST.ParseOptions, issue: SchemaIssue.Issue) =>
+        Effect.fail(new SchemaIssue.Encoding(ast, issue, input, options))
+      const canFailWriting = layout.fields.some((field) =>
+        field.layout._ !== "string" && field.layout._ !== "number" && field.layout._ !== "bool"
+      )
+      // Validated primitive payloads cannot produce a binary validation issue.
+      const writeField: typeof encodeStructField = canFailWriting
+        ? (ctx, field, value, writer) => {
+          issuePath[issuePathLen++] = field.name
+          encodeStructField(ctx, field, value, writer)
+          issuePathLen--
+        }
+        : encodeStructField
+      const hasOptional = fields.some((field) => field.optional)
+      const write = (values: Array<unknown>, input: unknown, options: SchemaAST.ParseOptions) => {
+        const ctx: EncodeContext = {
+          validated: true,
+          options,
+          positional: false,
+          indexSignatures: undefined,
+          extraShape: undefined,
+          intern: undefined,
+          dict: undefined
+        }
+        const w = pooledWriter ?? new Writer()
+        const pooled = w === pooledWriter
+        if (pooled) pooledWriter = undefined
+        const savedPath = issuePathLen
+        const savedPathStart = issuePathStart
+        issuePathStart = savedPath
+        try {
+          w.reset()
+          issuePathLen = issuePathStart
+          w.beginSized()
+          w.byte(mode.envelope)
+          if (hasOptional) {
+            for (let i = 0; i < layout.fields.length; i++) {
+              const value = values[i]
+              if (value !== InternalParser.missing) writeField(ctx, layout.fields[i], value, w)
+            }
+          } else {
+            for (let i = 0; i < layout.fields.length; i++) {
+              writeField(ctx, layout.fields[i], values[i], w)
+            }
+          }
+          w.endSized(0)
+          return Effect.succeed(w.out())
+        } catch (error) {
+          return error instanceof IssueError ? fail(input, options, error.issue) : Effect.die(error)
+        } finally {
+          w.abort()
+          issuePathLen = savedPath
+          issuePathStart = savedPathStart
+          if (pooled) pooledWriter = w
+        }
+      }
+      const propertyIssue = (
+        input: unknown,
+        options: SchemaAST.ParseOptions,
+        field: typeof fields[number],
+        issue: SchemaIssue.Issue
+      ) =>
+        fail(
+          input,
+          options,
+          new SchemaIssue.Composite(from, [new SchemaIssue.Pointer([field.name], issue)], input, options)
+        )
+      const accept = (
+        input: Record<PropertyKey, unknown>,
+        options: SchemaAST.ParseOptions,
+        values: Array<unknown>,
+        index: number,
+        original: unknown,
+        exit: Exit.Exit<unknown, SchemaIssue.Issue>
+      ): Effect.Effect<unknown, SchemaIssue.Issue, unknown> | undefined => {
+        const field = fields[index]
+        if (exit._tag === "Failure") {
+          const failure = SchemaAST.stepProperty(
+            { ast: from, input, options, out: {}, issues: undefined },
+            field,
+            exit
+          )!
+          return Interpreter.wrapEncoding(ast, input, options, failure)
+        }
+        const value = InternalParser.isSameExit(exit)
+          ? original
+          : (exit as InternalParser.Success<unknown>)[InternalParser.args]
+        if (value === InternalParser.missing && !field.optional) {
+          return propertyIssue(input, options, field, new SchemaIssue.MissingKey(field.type.context?.annotations))
+        }
+        values[field.wireIndex] = value
+      }
+      const resume = (
+        input: Record<PropertyKey, unknown>,
+        options: SchemaAST.ParseOptions,
+        values: Array<unknown>,
+        index: number,
+        original: unknown,
+        pending: Effect.Effect<unknown, SchemaIssue.Issue, unknown>
+      ) =>
+        Effect.flatMap(Effect.exit(pending), (exit) => {
+          const resumed = values.slice()
+          return accept(input, options, resumed, index, original, exit) ?? loop(input, options, resumed, index + 1)
+        })
+      const loop = (
+        input: Record<PropertyKey, unknown>,
+        options: SchemaAST.ParseOptions,
+        values: Array<unknown>,
+        start: number
+      ): Effect.Effect<unknown, SchemaIssue.Issue, unknown> => {
+        try {
+          for (let i = start; i < fields.length; i++) {
+            const field = fields[i]
+            const present = field.ownOnly ? Object.hasOwn(input, field.name) : field.name in input
+            const value = present ? input[field.name] : InternalParser.missing
+            if (typeof value === field.kind) {
+              values[field.wireIndex] = value
+              continue
+            }
+            if (field.kind !== undefined) {
+              if (!(value === InternalParser.missing && field.optional)) {
+                return propertyIssue(
+                  input,
+                  options,
+                  field,
+                  value === InternalParser.missing
+                    ? new SchemaIssue.MissingKey(field.type.context?.annotations)
+                    : new SchemaIssue.InvalidType(field.type, value, options)
+                )
+              }
+              values[field.wireIndex] = value
+              continue
+            }
+            const result = field.parser(value, options)
+            if (!effectIsExit(result)) {
+              return resume(input, options, values, i, value, result)
+            }
+            const failure = accept(input, options, values, i, value, result)
+            if (failure) return failure
+          }
+          return write(values, input, options)
+        } catch (error) {
+          return Effect.die(error)
+        }
+      }
+      // Required primitive fields need no optional/effect continuation state.
+      // Select this loop once, retaining the shared writer and issue handling.
+      const parse = fields.every((field) => field.kind !== undefined && !field.optional)
+        ? (input: Record<PropertyKey, unknown>, options: SchemaAST.ParseOptions, values: Array<unknown>) => {
+          try {
+            for (const field of fields) {
+              const present = field.ownOnly ? Object.hasOwn(input, field.name) : field.name in input
+              const value = present ? input[field.name] : InternalParser.missing
+              if (typeof value !== field.kind) {
+                return propertyIssue(
+                  input,
+                  options,
+                  field,
+                  value === InternalParser.missing
+                    ? new SchemaIssue.MissingKey(field.type.context?.annotations)
+                    : new SchemaIssue.InvalidType(field.type, value, options)
+                )
+              }
+              values[field.wireIndex] = value
+            }
+            return write(values, input, options)
+          } catch (error) {
+            return Effect.die(error)
+          }
+        }
+        : (input: Record<PropertyKey, unknown>, options: SchemaAST.ParseOptions, values: Array<unknown>) =>
+          loop(input, options, values, 0)
+      return (input, options) => {
+        if (options.errors === "all" || options.onExcessProperty !== undefined || options.concurrency !== undefined) {
+          return ordinary(input, options)
+        }
+        if (input === InternalParser.missing) return InternalParser.missingExit
+        if (!(typeof input === "object" && input !== null && !Array.isArray(input))) {
+          return fail(input, options, new SchemaIssue.InvalidType(from, input, options))
+        }
+        const values = new Array<unknown>(fields.length)
+        // A numeric-only array can quiet signaling NaNs. Start with a reference
+        // slot so retaining a number does not change its encoded float bits.
+        values[0] = InternalParser.missing
+        return parse(input as Record<PropertyKey, unknown>, options, values)
+      }
+    }
+  })
 }
 
 /**
@@ -555,8 +795,10 @@ function makeParser<T>(
         }
         if (headerLen + frameLen > buffered) return done()
         const savedPathLen = issuePathLen
+        const savedPathStart = issuePathStart
+        issuePathStart = savedPathLen
         try {
-          issuePathLen = 0
+          issuePathLen = issuePathStart
           const bodyStart = pos + headerLen
           indexSignatures.beginFrame()
           body.reset(buf, bodyStart, bodyStart + frameLen, parseOptions, indexSignatures, mode, dict)
@@ -577,6 +819,7 @@ function makeParser<T>(
           return out
         } finally {
           issuePathLen = savedPathLen
+          issuePathStart = savedPathStart
         }
         pos += headerLen + frameLen
       }
@@ -1214,13 +1457,17 @@ function invalid(expected: string, input?: unknown, options?: SchemaAST.ParseOpt
   throw issueError(new SchemaIssue.InvalidValue({ expected }, input, options))
 }
 
-// Materialize the ambient path only when raising an issue.
+// Nested frames append after their caller's path instead of overwriting it.
+// Materialize only the current frame's path when raising an issue.
 const issuePath: Array<PropertyKey> = []
 let issuePathLen = 0
+let issuePathStart = 0
 
 function issueError(issue: SchemaIssue.Issue): IssueError {
   return new IssueError(
-    issuePathLen === 0 ? issue : new SchemaIssue.Pointer(issuePath.slice(0, issuePathLen), issue)
+    issuePathLen === issuePathStart
+      ? issue
+      : new SchemaIssue.Pointer(issuePath.slice(issuePathStart, issuePathLen), issue)
   )
 }
 
@@ -4363,16 +4610,18 @@ function runFrames(
   if (pooled) pooledWriter = undefined
   w.reset()
   const savedPathLen = issuePathLen
+  const savedPathStart = issuePathStart
+  issuePathStart = savedPathLen
   // A batch is one output: a failure anywhere discards every frame in it, so
   // the dictionary commits or rolls back once for the whole call.
   let sent = false
   try {
     if (values === undefined) {
-      issuePathLen = 0
+      issuePathLen = issuePathStart
       writeFrame(ctx, layout, value, mode, w)
     } else {
       for (let i = 0; i < values.length; i++) {
-        issuePathLen = 0
+        issuePathLen = issuePathStart
         writeFrame(ctx, layout, values[i], mode, w)
       }
     }
@@ -4386,6 +4635,7 @@ function runFrames(
     }
     w.abort()
     issuePathLen = savedPathLen
+    issuePathStart = savedPathStart
     if (pooled) pooledWriter = w
   }
 }
@@ -5335,7 +5585,9 @@ function decodeOneShot(
   if (pooled) pooledReader = undefined
   r.reset(bytes, 0, bytes.length, options, undefined, mode, undefined)
   const savedPathLen = issuePathLen
-  issuePathLen = 0
+  const savedPathStart = issuePathStart
+  issuePathStart = savedPathLen
+  issuePathLen = issuePathStart
   try {
     const n = r.uvarint()
     if (n === 0) invalid("nonzero frame length", undefined, options)
@@ -5346,6 +5598,7 @@ function decodeOneShot(
     return value
   } finally {
     issuePathLen = savedPathLen
+    issuePathStart = savedPathStart
     r.release()
     if (pooled) pooledReader = r
   }

@@ -16,6 +16,8 @@ pnpm runtimeperf schema-binary --family formats
 pnpm runtimeperf schema-binary --family streaming
 pnpm runtimeperf schema-binary --family integers
 pnpm runtimeperf schema-binary --family number-arrays
+pnpm runtimeperf schema-binary --family specialization-controls
+pnpm runtimeperf schema-binary --family specialization-setup
 ```
 
 The suite replaces `benchmark/schema/SchemaBinary.ts` and
@@ -39,6 +41,13 @@ loaded module. Strict encode cases use `onExcessProperty: "error"` with valid
 inputs to measure the required validation pass.
 
 ## Migrated format and stream cases
+
+The specialization controls activate a plain binary codec before
+measuring ordinary schema parsing and whole-object-check fallback. They also measure
+encoding through JIT and AOT parent schemas. The AOT fixture generates its module
+in a separate process before installation, outside the measured operation.
+The setup group separates ordinary first parsing after activation from creating
+a fresh small binary codec without parsing a value.
 
 The number-arrays group measures arrays of 32 and 1024 numbers stored as
 eight-byte floating-point values. It compares ordinary codec operations with
@@ -76,9 +85,11 @@ fixed-width schemas in default and fingerprint mode. Each operation processes
 all 256 packets, either as separate frames or as one array frame. Divide
 `ns/op` by 256 for `ns/packet`.
 
-All codec cases run ordinary schema validation before writing. The writer skips
-redundant type checks but retains integer and fixed-width range checks required
-by the wire format. The harness controls warmup, rounds, and registration order.
+All codec cases apply schema validation before writing. Eligible struct codecs
+retain validated fields in temporary slots, then write them in wire order;
+other shapes use the ordinary schema parser. The writer skips redundant type
+checks but retains integer and fixed-width range checks required by the wire
+format. The harness controls warmup, rounds, and registration order.
 
 ## Size reports
 
