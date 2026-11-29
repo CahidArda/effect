@@ -132,8 +132,8 @@ export function toCodec<S extends Schema.Constraint>(schema: S, options?: Option
   const cache = options?.fingerprint === true ? fingerprintCodecCache : codecCache
   const cached = cache.get(schema)
   if (cached !== undefined) return cached
-  const { layout, target } = compileTarget(schema)
-  const codec = assembleCodec<S>(target, layout, compileMode(layout, options?.fingerprint))
+  const { layout, raw, target } = compileTarget(schema)
+  const codec = assembleCodec<S>(target, layout, compileMode(layout, options?.fingerprint), raw)
   cache.set(schema, codec)
   return codec
 }
@@ -147,8 +147,8 @@ export function toCodec<S extends Schema.Constraint>(schema: S, options?: Option
 export function toCodecStrict<S extends Schema.Constraint>(schema: S): toCodec<S> {
   const cached = strictCodecCache.get(schema)
   if (cached !== undefined) return cached
-  const { layout, target } = compileTarget(schema)
-  const codec = assembleCodec<S>(target, layout, strictMode)
+  const { layout, raw, target } = compileTarget(schema)
+  const codec = assembleCodec<S>(target, layout, strictMode, raw)
   strictCodecCache.set(schema, codec)
   return codec
 }
@@ -156,14 +156,142 @@ export function toCodecStrict<S extends Schema.Constraint>(schema: S): toCodec<S
 function assembleCodec<S extends Schema.Constraint>(
   target: Schema.Constraint,
   layout: Layout,
-  mode: Mode
+  mode: Mode,
+  raw: Schema.Constraint
 ): toCodec<S> {
   const codec = (Schema.Uint8Array as Schema.instanceOf<Uint8Array<ArrayBuffer>>).pipe(
     Schema.decodeTo(target, makeTransformation(layout, mode))
   ) as unknown as toCodec<S>
   installStructEncoder(codec.ast, target.ast, layout, mode)
   installStructDecoder(codec.ast, target.ast, layout, mode)
+  if (raw !== target || (raw.ast._tag === "Objects" && raw.ast.indexSignatures.length > 0)) {
+    installDirectDecoder(codec.ast, target.ast, raw.ast, layout, mode)
+  }
   return codec
+}
+
+// Prove the whole graph, not just its root. The reader constructs final values
+// only when its validation covers every field and index signature.
+function installDirectDecoder(
+  codec: SchemaAST.AST,
+  target: SchemaAST.AST,
+  raw: SchemaAST.AST,
+  layout: Layout,
+  mode: Mode
+): void {
+  if (mode.positional) return
+  CompilerRegistry.set(codec, {
+    get decodeEffect(): SchemaParser.Parser {
+      let fallback: SchemaParser.Parser | undefined
+      const ordinary: SchemaParser.Parser = (input, options) =>
+        (fallback ??= Interpreter.compile(
+          codec,
+          (child) => CompilerRegistry.lazyParser(CompilerRegistry.resolve, child, "parser")
+        ))(input, options)
+      const templates = new Map<StructLayout, Record<string, unknown>>()
+      const names = new Set<string>()
+      const seen = new Set<SchemaAST.AST>()
+      let arrays = false
+      const visit = (ast: SchemaAST.AST, layout: Layout): boolean => {
+        if (seen.has(ast)) return true
+        if (
+          ast.encoding || ast.checks || (ast as SchemaAST.Objects).encodingChecks || SchemaAST.isOptional(ast) ||
+          CompilerRegistry.resolve(ast).compiled !== undefined
+        ) return false
+        seen.add(ast)
+        switch (ast._tag) {
+          case "String":
+          case "Number":
+          case "Boolean":
+          case "Null":
+          case "Undefined":
+          case "BigInt":
+            return true
+          case "Suspend":
+            return visit(ast.thunk(), layout)
+          case "Arrays":
+            arrays = true
+            return layout._ === "array" && ast.elements.length === 0 && ast.rest.length === 1 &&
+              layout.uniform !== undefined && visit(ast.rest[0], layout.uniform)
+          case "Objects": {
+            if (layout._ !== "struct" || ast.indexSignatures.length > 1) return false
+            const index = ast.indexSignatures[0]
+            if (index) {
+              // Reading extra keys also writes to an internal array. Inherited
+              // index setters could run user code before the result is filled.
+              arrays = true
+              // Declared fields also have to satisfy the index signature. With
+              // matching plain scalar types, the wire check proves both.
+              const value = index.type
+              if (
+                index.parameter._tag !== "String" || !visit(index.parameter, layout) ||
+                (value._tag !== "String" && value._tag !== "Number" && value._tag !== "Boolean") ||
+                layout.extraAll === undefined || !visit(value, layout.extraAll.layout) ||
+                ast.propertySignatures.some((field) => field.type._tag !== value._tag)
+              ) return false
+            } else if (ast.propertySignatures.length === 0) return false
+            const fields = new Map(layout.fields.map((field) => [field.name, field.layout]))
+            for (const field of ast.propertySignatures) {
+              const name = String(field.name)
+              names.add(name)
+              const child = fields.get(name)
+              if (child === undefined || !visit(field.type, child)) return false
+            }
+            templates.set(layout, Object.fromEntries(ast.propertySignatures.map((field) => [field.name, undefined])))
+            return true
+          }
+          default:
+            return false
+        }
+      }
+      const source = codec.encoding![0].to
+      if (
+        CompilerRegistry.resolve(target).compiled !== undefined ||
+        CompilerRegistry.resolve(source).compiled !== undefined || !visit(raw, layout)
+      ) {
+        return ordinary
+      }
+      const parseSource = CompilerRegistry.resolve(source).parser
+      const keys = Array.from(names)
+      const inheritedIndexes = () => {
+        if (Array.prototype.length !== 0 || Object.getPrototypeOf(Array.prototype) !== Object.prototype) return true
+        for (const key of Object.getOwnPropertyNames(Object.prototype)) {
+          const first = key.charCodeAt(0)
+          if (first >= 48 && first <= 57 && String(Number(key)) === key && Number(key) < 0xFFFFFFFF) return true
+        }
+        return false
+      }
+      return (input, options) => {
+        if (
+          options.errors === "all" || options.onExcessProperty !== undefined || options.concurrency !== undefined ||
+          keys.some((key) => key in Object.prototype) || (arrays && inheritedIndexes())
+        ) {
+          return ordinary(input, options)
+        }
+        if (input === InternalParser.missing) return InternalParser.missingExit
+        const decode = (value: unknown) => {
+          if (value === InternalParser.missing) return InternalParser.missingExit
+          try {
+            return Effect.succeed(
+              decodeOneShot(layout, value as Uint8Array, options, mode, undefined, undefined, templates)
+            )
+          } catch (error) {
+            if (error === directDecodeFallback) return ordinary(input, options)
+            return error instanceof IssueError
+              ? Effect.fail(new SchemaIssue.Encoding(codec, error.issue, input, options))
+              : Effect.die(error)
+          }
+        }
+        const result = parseSource(input, options)
+        if (effectIsExit(result) && result._tag === "Success") {
+          return decode(
+            InternalParser.isSameExit(result) ? input : (result as InternalParser.Success<unknown>)[InternalParser.args]
+          )
+        }
+        return Effect.flatMapEager(Interpreter.wrapEncoding(codec, input, options, result), decode)
+      }
+    }
+  })
 }
 
 // Read the entire frame into slots before running user code. The schema pass
@@ -2074,6 +2202,7 @@ class Reader {
   // String tables shared by every frame on one connection; `undefined` for a
   // one-shot decode, where each frame stands alone.
   dict: DictRead | undefined
+  structTemplates: ReadonlyMap<StructLayout, Record<string, unknown>> | undefined
   reset(
     buf: Uint8Array,
     start: number,
@@ -2083,6 +2212,7 @@ class Reader {
     mode: Mode,
     dict: DictRead | undefined
   ) {
+    this.structTemplates = undefined
     this.nesting = 0
     this.view = undefined
     this.buf = buf
@@ -2096,6 +2226,7 @@ class Reader {
     this.dict = dict
   }
   release() {
+    this.structTemplates = undefined
     this.pos = this.end = this.nesting = 0
     this.buf = EMPTY_READER_BUFFER
     this.view = undefined
@@ -4857,6 +4988,10 @@ function isSuccessExit(value: unknown): boolean {
   return Exit.isExit(value) && Exit.isSuccess(value)
 }
 
+// The direct reader must stop before an inherited setter can observe a partly
+// built result. Its caller restarts with the ordinary decoder after release.
+const directDecodeFallback = Symbol()
+
 // Unknown union members resolve to this sentinel.
 const ABSENT = globalThis.Symbol.for("~effect/encoding/SchemaBinary/absent")
 
@@ -4937,7 +5072,10 @@ function decodeExtraPair(
   issuePath[issuePathLen++] = key
   const value = decodeFieldPayload(signature.layout, signature.wireMask, kind, r)
   issuePathLen--
-  if (value !== ABSENT) assignProperty(out, key, value)
+  if (value !== ABSENT) {
+    if (r.structTemplates !== undefined && Object.hasOwn(Object.prototype, key)) throw directDecodeFallback
+    assignProperty(out, key, value)
+  }
 }
 
 function decodeExtraKey(keys: Array<unknown>, code: number, keyCode: number, r: Reader): string {
@@ -5062,7 +5200,10 @@ function decodeStruct(
     r.intern = undefined
   }
   const slots = Array.isArray(output) ? output : undefined
-  const out = (output ?? {}) as Record<string, unknown>
+  const out = (output ?? (r.structTemplates === undefined ? {} : { ...r.structTemplates.get(layout) })) as Record<
+    string,
+    unknown
+  >
   // Use bitmasks for common structs and allocate sets only when needed.
   let seenMask = 0
   let presentMask = 0
@@ -5280,7 +5421,7 @@ function decodeRunRow(
   r: Reader
 ): unknown {
   const struct = plan.struct
-  const out: Record<string, unknown> = {}
+  const out: Record<string, unknown> = r.structTemplates === undefined ? {} : { ...r.structTemplates.get(struct) }
   let presentMask = 0
   let presentWide: Set<number> | undefined
   const code = r.uvarint()
@@ -5785,12 +5926,14 @@ function decodeOneShot(
   options: SchemaAST.ParseOptions,
   mode: Mode,
   output?: Record<string, unknown> | Array<unknown>,
-  order?: Array<Field>
+  order?: Array<Field>,
+  templates?: ReadonlyMap<StructLayout, Record<string, unknown>>
 ): unknown {
   const r = pooledReader ?? new Reader()
   const pooled = r === pooledReader
   if (pooled) pooledReader = undefined
   r.reset(bytes, 0, bytes.length, options, undefined, mode, undefined)
+  r.structTemplates = templates
   const savedPathLen = issuePathLen
   const savedPathStart = issuePathStart
   issuePathStart = savedPathLen
@@ -5841,6 +5984,7 @@ function compileMode(layout: Layout, fingerprint: boolean | undefined): Mode {
 }
 
 interface CompiledTarget {
+  readonly raw: Schema.Constraint
   readonly target: Schema.Constraint
   readonly layout: Layout
   readonly exact: boolean
@@ -5854,7 +5998,7 @@ const compileTargetFromAst = memoize((ast: SchemaAST.AST): CompiledTarget => {
   const raw = Schema.make<Schema.Constraint>(toBinaryAST(ast))
   const { exact, exitSuccess, layout, recursive } = compileLayout(raw.ast)
   // Only recursive schemas need the cycle walk.
-  return { target: recursive ? withCycleGuard(raw) : raw, layout, exact, exitSuccess, recursive }
+  return { raw, target: recursive ? withCycleGuard(raw) : raw, layout, exact, exitSuccess, recursive }
 })
 
 function compileTarget(schema: Schema.Constraint): CompiledTarget {
