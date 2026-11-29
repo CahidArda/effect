@@ -71,7 +71,7 @@ describe("runtimeperf registry", () => {
     const families = Map.groupBy(binary, (fixture) => fixture.family)
     assert.deepEqual(
       Object.fromEntries([...families].map(([family, fixtures]) => [family, fixtures.length])),
-      { validation: 10, initialization: 10, "excess-properties": 4, formats: 56, streaming: 70, integers: 48 }
+      { "number-arrays": 16, validation: 14, initialization: 10, "excess-properties": 4, formats: 56, streaming: 70, integers: 48 }
     )
     for (const fixtures of Map.groupBy(families.get("formats"), (fixture) => fixture.scenario).values()) {
       assert.deepEqual(fixtures.map((fixture) => fixture.implementation).sort(), [

@@ -105,7 +105,17 @@ const cause = Cause.fromReasons([
   Cause.makeInterruptReason(42)
 ])
 
+const fieldIds = [1, 15, 16, 2047, 2048, 262143, 262144, 33554431, 33554432, 0xFFFFFFFF]
+
 export const wireCases: ReadonlyArray<WireCase> = [
+  {
+    name: "field-id-boundaries",
+    schema: Schema.Struct(Object.fromEntries(fieldIds.map((id) => [
+      `f${id}`,
+      Schema.Number.pipe(SchemaBinary.fieldId(id))
+    ]))),
+    values: [0, -0, 1, -1, 0.125, Math.PI].map((n) => Object.fromEntries(fieldIds.map((id) => [`f${id}`, n])))
+  },
   { name: "number-boundaries", schema: Schema.Number, values: numbers },
   {
     name: "checked-integers",
@@ -237,6 +247,11 @@ export const wireCases: ReadonlyArray<WireCase> = [
     name: "number-arrays",
     schema: Schema.Array(Schema.Number),
     values: [[], [0], [1, 2, 127, 128], [0.1, 1.25, -1.25], [Math.PI, 1, -0, NaN, Infinity], numbers]
+  },
+  {
+    name: "optional-number-arrays",
+    schema: Schema.Array(Schema.optionalKey(Schema.Number)),
+    values: [[], [Math.PI, -0, 1], [1, 2.5]]
   },
   { name: "integer-arrays", schema: Schema.Array(Schema.Int), values: [[], [1, -1, 63, 64, Number.MAX_SAFE_INTEGER]] },
   { name: "fixed-arrays", schema: Schema.Array(SchemaBinary.int32), values: [[], [0, -1, -2147483648, 2147483647]] },

@@ -2003,7 +2003,7 @@ interface Slot {
 
 interface ArrayLayout {
   readonly _: "array"
-  readonly ast: SchemaAST.AST
+  readonly ast: SchemaAST.Arrays
   readonly elements: Array<Slot>
   readonly rest: Array<Layout>
   readonly hasCount: boolean
@@ -3933,7 +3933,9 @@ function encodeArray(ctx: EncodeContext, layout: ArrayLayout, arr: ReadonlyArray
   const uniform = layout.uniform
   if (uniform !== undefined) {
     if (layout.uniformNumbers) {
-      encodeNumberRun(ctx, arr, count, w)
+      // Optional elements can disappear during schema encoding, leaving holes.
+      const validated = ctx.validated && !SchemaAST.isOptional(layout.ast.rest[0])
+      encodeNumberRun(ctx, arr, count, w, validated)
       return
     }
     // Only a run field holding an array of strings hands over an intern table.
@@ -3974,7 +3976,13 @@ function encodeArray(ctx: EncodeContext, layout: ArrayLayout, arr: ReadonlyArray
 // synchronous `encodeNumberRun` call.
 const numberRunScales: Array<number> = []
 
-function encodeNumberRun(ctx: EncodeContext, arr: ReadonlyArray<unknown>, count: number, w: Writer) {
+function encodeNumberRun(
+  ctx: EncodeContext,
+  arr: ReadonlyArray<unknown>,
+  count: number,
+  w: Writer,
+  validated: boolean
+) {
   let varint = true
   let decimal = true
   for (let i = 0; i < count; i++) {
@@ -3993,6 +4001,7 @@ function encodeNumberRun(ctx: EncodeContext, arr: ReadonlyArray<unknown>, count:
       const scale = decimalScale(value)
       if (scale === 0) decimal = false
       else numberRunScales[i] = scale
+      if (!decimal && validated) break
     }
   }
   if (varint) {
@@ -4012,7 +4021,11 @@ function encodeNumberRun(ctx: EncodeContext, arr: ReadonlyArray<unknown>, count:
     }
   } else {
     w.byte(NUMBER_RUN_F64)
-    for (let i = 0; i < count; i++) w.f64(arr[i] as number)
+    w.ensure(count * 8)
+    for (let i = 0; i < count; i++) {
+      w.view.setFloat64(w.start + w.len, arr[i] as number, true)
+      w.len += 8
+    }
   }
 }
 
@@ -5025,7 +5038,11 @@ function decodeNumberRun(out: Array<unknown>, count: number, r: Reader): Array<u
   const mode = r.byte()
   if (mode === NUMBER_RUN_F64) {
     if (r.remaining !== count * 8) invalid("f64", undefined, r.options)
-    for (let i = 0; i < count; i++) out[i] = r.f64()
+    const view = r.view ?? r.dataView()
+    for (let i = 0; i < count; i++) {
+      out[i] = view.getFloat64(r.pos, true)
+      r.pos += 8
+    }
     return out
   }
   if (mode === NUMBER_RUN_DECIMAL) {

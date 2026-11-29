@@ -15,10 +15,10 @@ The corpus in `schemaBinaryCases.ts` covers:
 
 - Numeric representation boundaries, negative zero, non-finite numbers, arbitrary
   bigints, fixed-width integers, UTF-8 strings, symbols, literals, enums, and JSON.
-- Empty and optional fields, explicit field IDs, records with sorted keys,
+- Empty and optional fields, explicit field IDs at every tag byte-width boundary, records with sorted keys,
   `__proto__`, fixed fields with additional keys, tuples and rest elements, tagged
   and untagged unions, and recursive structures.
-- Packed arrays, numeric representation changes, array-length boundaries,
+- Packed arrays with required or optional numeric elements, numeric representation changes, array-length boundaries,
   repeated struct rows, optional-field masks, the 30-field row limit, repeated
   strings, string arrays, and record keys within rows.
 - Every native declaration supported by the binary compiler, plus containers

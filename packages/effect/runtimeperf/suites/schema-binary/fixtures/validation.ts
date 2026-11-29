@@ -24,6 +24,18 @@ const fixtures = {
     schema: () => Schema.Struct({ age: Schema.Number, name: Schema.String }),
     value: (index: number) => ({ age: index + 42, name: `person-${index}` })
   },
+  checked: {
+    schema: () =>
+      Schema.Struct({
+        age: Schema.Number.check(Schema.makeFilter((n) => n >= 0 && Number.isInteger(n))),
+        name: Schema.String
+      }),
+    value: (index: number) => ({ age: index + 42, name: `person-${index}` })
+  },
+  transformed: {
+    schema: () => Schema.Struct({ age: Schema.NumberFromString, name: Schema.String }),
+    value: (index: number) => ({ age: index + 42, name: `person-${index}` })
+  },
   wide: {
     schema: () => Schema.Struct(fields),
     value: (index: number) => Object.fromEntries(Object.keys(fields).map((key, field) => [key, index + field]))
@@ -56,9 +68,22 @@ const validationCase = (
   const options = strict ? { onExcessProperty: "error" } as const : undefined
   const encode = Schema.encodeUnknownSync(codec, options)
   const decode = Schema.decodeUnknownSync(codec)
+  const encodeStrings = name === "transformed"
+    ? SchemaBinary.encodeUnknownSync(Schema.Struct({ age: Schema.String, name: Schema.String }))
+    : undefined
+  if (name === "checked") {
+    const invalid = { age: -1, name: "person-invalid" }
+    assert.throws(() => encode(invalid))
+    const unchecked = SchemaBinary.encodeUnknownSync(fixtures.small.schema())(invalid).slice()
+    assert.throws(() => decode(unchecked))
+  }
   const inputs = Array.from({ length: 16 }, (_, index) => {
     const value = fixture.value(index)
     const bytes = encode(value).slice()
+    if (encodeStrings) {
+      const expected = fixtures.transformed.value(index)
+      assert.deepStrictEqual(bytes, encodeStrings({ ...expected, age: String(expected.age) }))
+    }
     assert.deepStrictEqual(decode(bytes), value)
     return { value, bytes }
   })
@@ -93,6 +118,10 @@ export const smallDecode = validationCase("small", "decode")
 export const smallFirstEncode = validationCase("small", "encode", true)
 export const smallFirstDecode = validationCase("small", "decode", true)
 export const smallStrictEncode = validationCase("small", "encode", false, true)
+export const checkedEncode = validationCase("checked", "encode")
+export const checkedDecode = validationCase("checked", "decode")
+export const transformedEncode = validationCase("transformed", "encode")
+export const transformedDecode = validationCase("transformed", "decode")
 export const wideEncode = validationCase("wide", "encode")
 export const wideDecode = validationCase("wide", "decode")
 export const wideFirstEncode = validationCase("wide", "encode", true)

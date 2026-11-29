@@ -3149,12 +3149,12 @@ export const Objects: new(
           const hasKey = property.ownOnly ? Object.hasOwn(record, name) : name in record
           const value = hasKey ? record[name] : InternalParser.missing
           const exit = property.parser(value, options)
-          if (!effectIsExit(exit)) {
-            return resume(state, index, exit)
-          }
           if (InternalParser.isSameExit(exit)) {
             if (hasKey) InternalRecord.assignProperty(out, name, value)
             continue
+          }
+          if (!effectIsExit(exit)) {
+            return resume(state, index, exit)
           }
           const terminal = stepProperty(state, property, exit)
           if (terminal) return terminal

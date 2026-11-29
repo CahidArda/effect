@@ -15,6 +15,7 @@ pnpm runtimeperf schema-binary --family excess-properties
 pnpm runtimeperf schema-binary --family formats
 pnpm runtimeperf schema-binary --family streaming
 pnpm runtimeperf schema-binary --family integers
+pnpm runtimeperf schema-binary --family number-arrays
 ```
 
 The suite replaces `benchmark/schema/SchemaBinary.ts` and
@@ -26,6 +27,10 @@ feed shapes are registered in `runtimeperf/config.json`.
 
 Encode and decode are measured separately for a scalar, a small struct, a
 32-field struct, a struct with additional record keys, and a recursive tree.
+Additional small-struct cases exercise a custom check and a number/string
+transformation. Checked fixtures reject invalid values in both directions
+before timing; transformed fixtures verify the decoded values and compare their
+bytes with an explicit string-field schema.
 Each case rotates through 16 values. Repeated-operation cases prepare the
 codec and parsers before timing. First-use cases create a fresh schema and
 codec and perform their first encode or decode inside the measured operation.
@@ -34,6 +39,14 @@ loaded module. Strict encode cases use `onExcessProperty: "error"` with valid
 inputs to measure the required validation pass.
 
 ## Migrated format and stream cases
+
+The number-arrays group measures arrays of 32 and 1024 numbers stored as
+eight-byte floating-point values. It compares ordinary codec operations with
+the direct encoder and reusable parser. Each operation processes one complete
+array and rotates through 16 inputs; parsers are prepared before timing.
+Additional controls cover fingerprint frames and arrays using variable-length
+integers or the compact decimal encoding. Optional numeric elements retain
+writer validation because schema encoding can leave holes in the array.
 
 The formats group compares SchemaBinary default and fingerprint modes with
 Effect JSON codecs and protobufjs. It includes a small record, nested data,

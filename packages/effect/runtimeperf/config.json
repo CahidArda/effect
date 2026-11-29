@@ -15,6 +15,134 @@
       "name": "schema-binary",
       "fixtures": [
         {
+          "file": "suites/schema-binary/fixtures/arrays.ts",
+          "defaults": {
+            "tier": 1,
+            "implementation": "effect",
+            "astTags": [
+              "Arrays",
+              "Number",
+              "Declaration"
+            ],
+            "path": "valid",
+            "family": "number-arrays"
+          },
+          "cases": [
+            {
+              "name": "f64-small-encode",
+              "export": "f64SmallEncode",
+              "scenario": "binary-f64-small-encode",
+              "operation": "encode",
+              "size": 32
+            },
+            {
+              "name": "f64-small-decode",
+              "export": "f64SmallDecode",
+              "scenario": "binary-f64-small-decode",
+              "operation": "decode",
+              "size": 32
+            },
+            {
+              "name": "f64-small-direct-encode",
+              "export": "f64SmallDirectEncode",
+              "scenario": "binary-f64-small-direct-encode",
+              "operation": "encode",
+              "size": 32
+            },
+            {
+              "name": "f64-small-direct-decode",
+              "export": "f64SmallDirectDecode",
+              "scenario": "binary-f64-small-direct-decode",
+              "operation": "decode",
+              "size": 32
+            },
+            {
+              "name": "f64-large-encode",
+              "export": "f64LargeEncode",
+              "scenario": "binary-f64-large-encode",
+              "operation": "encode",
+              "size": 1024
+            },
+            {
+              "name": "f64-large-decode",
+              "export": "f64LargeDecode",
+              "scenario": "binary-f64-large-decode",
+              "operation": "decode",
+              "size": 1024
+            },
+            {
+              "name": "f64-large-direct-encode",
+              "export": "f64LargeDirectEncode",
+              "scenario": "binary-f64-large-direct-encode",
+              "operation": "encode",
+              "size": 1024
+            },
+            {
+              "name": "f64-large-direct-decode",
+              "export": "f64LargeDirectDecode",
+              "scenario": "binary-f64-large-direct-decode",
+              "operation": "decode",
+              "size": 1024
+            },
+            {
+              "name": "f64-fingerprint-encode",
+              "export": "f64FingerprintEncode",
+              "scenario": "binary-f64-fingerprint-encode",
+              "operation": "encode",
+              "size": 1024
+            },
+            {
+              "name": "f64-fingerprint-decode",
+              "export": "f64FingerprintDecode",
+              "scenario": "binary-f64-fingerprint-decode",
+              "operation": "decode",
+              "size": 1024
+            },
+            {
+              "name": "varint-encode",
+              "export": "varintEncode",
+              "scenario": "binary-varint-encode",
+              "operation": "encode",
+              "size": 1024
+            },
+            {
+              "name": "varint-decode",
+              "export": "varintDecode",
+              "scenario": "binary-varint-decode",
+              "operation": "decode",
+              "size": 1024
+            },
+            {
+              "name": "decimal-encode",
+              "export": "decimalEncode",
+              "scenario": "binary-decimal-encode",
+              "operation": "encode",
+              "size": 1024
+            },
+            {
+              "name": "decimal-decode",
+              "export": "decimalDecode",
+              "scenario": "binary-decimal-decode",
+              "operation": "decode",
+              "size": 1024
+            },
+            {
+              "name": "optional-number-array-encode",
+              "export": "optionalEncode",
+              "scenario": "binary-optional-number-array-encode",
+              "operation": "encode",
+              "size": 1024
+            },
+            {
+              "name": "optional-number-array-decode",
+              "export": "optionalDecode",
+              "scenario": "binary-optional-number-array-decode",
+              "operation": "decode",
+              "size": 1024
+            }
+          ]
+        },
+        {
           "file": "suites/schema-binary/fixtures/validation.ts",
           "defaults": {
             "tier": 1,
@@ -95,6 +223,62 @@
               "size": 2,
               "family": "initialization",
               "astTags": ["Objects", "Number", "Declaration"]
+            },
+            {
+              "name": "checked-encode",
+              "export": "checkedEncode",
+              "scenario": "binary-checked-encode",
+              "operation": "encode",
+              "size": 2,
+              "family": "validation",
+              "astTags": [
+                "Objects",
+                "Number",
+                "String",
+                "Declaration"
+              ]
+            },
+            {
+              "name": "checked-decode",
+              "export": "checkedDecode",
+              "scenario": "binary-checked-decode",
+              "operation": "decode",
+              "size": 2,
+              "family": "validation",
+              "astTags": [
+                "Objects",
+                "Number",
+                "String",
+                "Declaration"
+              ]
+            },
+            {
+              "name": "transformed-encode",
+              "export": "transformedEncode",
+              "scenario": "binary-transformed-encode",
+              "operation": "encode",
+              "size": 2,
+              "family": "validation",
+              "astTags": [
+                "Objects",
+                "Number",
+                "String",
+                "Declaration"
+              ]
+            },
+            {
+              "name": "transformed-decode",
+              "export": "transformedDecode",
+              "scenario": "binary-transformed-decode",
+              "operation": "decode",
+              "size": 2,
+              "family": "validation",
+              "astTags": [
+                "Objects",
+                "Number",
+                "String",
+                "Declaration"
+              ]
             },
             {
               "name": "small-strict-encode",
@@ -2585,6 +2769,16 @@
           },
           "cases": [
             {
+              "name": "object-2-valid-effect",
+              "export": "effectObject2Valid",
+              "scenario": "object-2-valid",
+              "implementation": "effect",
+              "family": "objects",
+              "astTags": ["Objects"],
+              "path": "valid",
+              "size": 2
+            },
+            {
               "name": "object-32-valid-effect",
               "export": "effectObject32Valid",
               "scenario": "object-32-valid",
@@ -2595,6 +2789,32 @@
               ],
               "path": "valid",
               "size": 32
+            },
+            {
+              "name": "object-32-encode-effect",
+              "export": "effectObject32Encode",
+              "scenario": "object-32-encode",
+              "implementation": "effect",
+              "family": "objects",
+              "astTags": [
+                "Objects"
+              ],
+              "path": "valid",
+              "size": 32,
+              "operation": "encode"
+            },
+            {
+              "name": "object-32-invalid-first-effect",
+              "export": "effectObject32InvalidFirst",
+              "scenario": "object-32-invalid-first",
+              "implementation": "effect",
+              "family": "objects",
+              "astTags": [
+                "Objects"
+              ],
+              "path": "invalid",
+              "size": 32,
+              "operation": "decode"
             },
             {
               "name": "object-32-invalid-last-effect",
@@ -2617,6 +2837,26 @@
               "astTags": [
                 "Arrays"
               ],
+              "path": "valid",
+              "size": 32
+            },
+            {
+              "name": "array-32-invalid-first-effect",
+              "export": "effectArray32InvalidFirst",
+              "scenario": "array-32-invalid-first",
+              "implementation": "effect",
+              "family": "arrays",
+              "astTags": ["Arrays", "String"],
+              "path": "invalid",
+              "size": 32
+            },
+            {
+              "name": "array-32-transformed-effect",
+              "export": "effectArray32Transformed",
+              "scenario": "array-32-transformed",
+              "implementation": "effect",
+              "family": "arrays",
+              "astTags": ["Arrays", "String", "Number"],
               "path": "valid",
               "size": 32
             },

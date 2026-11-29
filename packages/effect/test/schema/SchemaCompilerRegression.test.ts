@@ -11,10 +11,79 @@ import {
   SchemaTransformation
 } from "effect"
 import * as Codegen from "effect/internal/schema/codegen"
+import * as InternalParser from "effect/internal/schema/parser"
 import { SchemaCompiler, SchemaJITCompiler } from "effect/schema"
 import { deepStrictEqual, strictEqual } from "../utils/assert.ts"
 
 describe("compiler regression contracts", () => {
+  it("creates fresh wide struct results and reads input getters once in both directions", () => {
+    const fields = Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`f${i}`, Schema.Number]))
+    const schema = Schema.Struct({ ...fields, n: Schema.NumberFromString, ["__proto__"]: Schema.String })
+    const common = { ...Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`f${i}`, i])), ["__proto__"]: "own" }
+    for (const encode of [false, true]) {
+      const inputValues = { ...common, n: encode ? 42 : "42" }
+      const expected = { ...common, n: encode ? "42" : 42 }
+      let reads = 0
+      const input = Object.defineProperties(
+        {},
+        Object.fromEntries(
+          Object.entries(inputValues).map(([key, value]) => [
+            key,
+            {
+              enumerable: true,
+              get: () => {
+                reads++
+                return value
+              }
+            }
+          ])
+        )
+      )
+      const parse = encode ? Schema.encodeUnknownSync(schema) : Schema.decodeUnknownSync(schema)
+      const first = parse(input)
+      const second = parse(input)
+      assert.strictEqual(reads, Object.keys(inputValues).length * 2)
+      assert.notStrictEqual(first, second)
+      assert.notStrictEqual(first, input)
+      assert.strictEqual(Object.getPrototypeOf(first), Object.prototype)
+      assert.deepStrictEqual(Object.keys(first), [...Object.keys(fields), "n", "__proto__"])
+      assert.deepStrictEqual<PropertyDescriptorMap>(
+        Object.getOwnPropertyDescriptors(first),
+        Object.getOwnPropertyDescriptors(expected)
+      )
+      assert.deepStrictEqual(second, expected)
+    }
+  })
+
+  it.effect("keeps wide suspended struct results independent across executions", () =>
+    Effect.gen(function*() {
+      let ids = 0
+      const fields = Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`f${i}`, Schema.Number]))
+      const values = Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`f${i}`, i]))
+      const schema = Schema.Struct({
+        prefix: Schema.Number,
+        id: Schema.Number.pipe(Schema.decode({
+          decode: SchemaGetter.transformEffect(() => Effect.sync(() => ++ids)),
+          encode: SchemaGetter.passthrough()
+        })),
+        ...fields
+      })
+      const program = SchemaParser.decodeUnknownEffect(schema)({ prefix: 0, id: 0, ...values })
+      const first = yield* program
+      const second = yield* program
+      assert.notStrictEqual(first, second)
+      assert.deepStrictEqual(first, { prefix: 0, id: 1, ...values })
+      assert.deepStrictEqual(second, { prefix: 0, id: 2, ...values })
+    }))
+
+  it.effect("lets a custom field parser accept missing fields without adding undefined properties", () =>
+    Effect.gen(function*() {
+      const schema = Schema.Struct(Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`f${i}`, Schema.Number])))
+      const parse = (schema.ast as SchemaAST.Objects).getParser(() => () => InternalParser.sameExit)
+      const out = yield* parse({ f0: undefined }, SchemaAST.defaultParseOptions)
+      assert.deepStrictEqual(out, { f0: undefined })
+    }))
+
   it.effect("re-running a compiled Struct decoder keeps earlier results intact", () =>
     Effect.gen(function*() {
       let ids = 0

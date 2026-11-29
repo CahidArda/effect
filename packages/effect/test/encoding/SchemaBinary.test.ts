@@ -18,6 +18,7 @@ import {
   Redacted,
   Result,
   Schema,
+  SchemaGetter,
   SchemaIssue,
   SchemaParser,
   SchemaTransformation,
@@ -524,14 +525,122 @@ describe("SchemaBinary", () => {
       )
     })
 
+    it("preserves packed f64 bytes and retained frames when an array exceeds the output arena", () => {
+      const schema = Schema.Array(Schema.Number)
+      const values = Array.from({ length: 10_000 }, (_, i) => i % 2 ? -0 : Math.PI)
+      const payload = new Uint8Array(values.length * 8)
+      const view = new DataView(payload.buffer)
+      values.forEach((value, index) => view.setFloat64(index * 8, value, true))
+      const count = uvarint(values.length)
+      const expected = concat(
+        Uint8Array.from([...uvarint(2 + count.length + payload.length), 0x20, ...count, 0]),
+        payload
+      )
+      const codec = SchemaBinary.toCodec(schema)
+      const retained: Array<Uint8Array> = []
+      for (const encode of [Schema.encodeUnknownSync(codec), SchemaBinary.encodeUnknownSync(schema)]) {
+        for (let i = 0; i < 3; i++) retained.push(encode(values))
+      }
+      SchemaBinary.encodeUnknownSync(schema)(values.map((value) => value + 1))
+      for (const bytes of retained) {
+        assert.deepStrictEqual(bytes, expected)
+        assert.deepStrictEqual(Schema.decodeUnknownSync(codec)(bytes), values)
+        assert.deepStrictEqual(SchemaBinary.parser(schema).feedSync(bytes), [values])
+      }
+    })
+
+    it("rejects packed f64 payloads whose size differs from the element count", () => {
+      const schema = Schema.Array(Schema.Number)
+      const codec = SchemaBinary.toCodec(schema)
+      const valid = Schema.encodeUnknownSync(codec)([Math.PI, -0]).slice()
+      for (const delta of [-1, 1]) {
+        const invalid = new Uint8Array(valid.length + delta)
+        invalid.set(valid.subarray(0, invalid.length))
+        invalid[0] += delta
+        assert.match(schemaError(() => Schema.decodeUnknownSync(codec)(invalid)).message, /Expected f64/)
+        assert.match(schemaError(() => SchemaBinary.parser(schema).feedSync(invalid)).message, /Expected f64/)
+      }
+    })
+
     it("rejects non-number elements in uniform number arrays", () => {
-      const codec = SchemaBinary.toCodec(Schema.Array(Schema.Number))
+      const schema = Schema.Array(Schema.Number)
+      const encoders = [Schema.encodeUnknownSync(SchemaBinary.toCodec(schema)), SchemaBinary.encodeUnknownSync(schema)]
       for (const value of ["x", undefined, null, 1n]) {
         // a leading Math.PI settles the run on f64 before value is reached
         for (const first of [1, Math.PI]) {
-          const error = schemaError(() => Schema.encodeUnknownSync(codec)([first, value, 3] as any))
-          assert.include(error.message, "Expected number")
-          assert.include(error.message, "at [1]")
+          for (const encode of encoders) {
+            const error = schemaError(() => encode([first, 2, 3, value]))
+            assert.match(error.message, /Expected (a )?number/)
+            assert.include(error.message, "at [3]")
+          }
+        }
+      }
+    })
+
+    it("validates every array element and reads getters once before writing f64 values", () => {
+      const values = [Math.PI, 1, 2, 3]
+      let reads = 0
+      const input: Array<number> = []
+      for (const [index, value] of values.entries()) {
+        Object.defineProperty(input, index, {
+          enumerable: true,
+          get: () => {
+            reads++
+            return value
+          }
+        })
+      }
+      const codec = SchemaBinary.toCodec(Schema.Array(Schema.Number))
+      const bytes = Schema.encodeUnknownSync(codec)(input)
+      assert.strictEqual(reads, values.length)
+      assert.deepStrictEqual(Schema.decodeUnknownSync(codec)(bytes), values)
+    })
+
+    it("transforms array elements before classifying their numeric wire representation", () => {
+      const codec = SchemaBinary.toCodec(Schema.Array(Schema.flip(Schema.NumberFromString)))
+      const values = [String(Math.PI), "2", "3"]
+      const bytes = Schema.encodeUnknownSync(codec)(values)
+      assert.deepStrictEqual(bytes, encode(Schema.Array(Schema.Number), values.map(Number)))
+      assert.deepStrictEqual(Schema.decodeUnknownSync(codec)(bytes), values)
+    })
+
+    it("validates the full numeric array in a wire-selected union member", () => {
+      const schema = Schema.Union([
+        Schema.Struct({ tag: Schema.Literal("x"), values: Schema.Array(Schema.Number) }),
+        Schema.Struct({ tag: Schema.Literal("x"), version: Schema.Literal("v"), values: Schema.Array(Schema.Unknown) })
+      ])
+      const value = { tag: "x", version: "v", values: [Math.PI, 2, 3, "wrong for the first wire variant"] }
+      assert.isTrue(Schema.is(schema)(value))
+      for (const fingerprint of [false, true]) {
+        const codec = SchemaBinary.toCodec(schema, { fingerprint })
+        assert.throws(() => Schema.encodeUnknownSync(codec)(value), Schema.SchemaError, /number/)
+      }
+    })
+
+    it("rejects holes left by optional numeric element encodings", () => {
+      const element = Schema.optionalKey(Schema.Number).pipe(Schema.decode({
+        decode: SchemaGetter.passthrough(),
+        encode: SchemaGetter.transformOptional((value) => Option.filter(value, (n) => n !== 2))
+      }))
+      const schema = Schema.Array(element)
+      const value = [Math.PI, 1, 2, 3]
+      const parsed = Schema.encodeUnknownSync(schema)(value)
+      assert.strictEqual(parsed.length, 4)
+      assert.isFalse(Object.hasOwn(parsed, 2))
+      for (const fingerprint of [false, true]) {
+        const options = { fingerprint }
+        const codec = SchemaBinary.toCodec(schema, options)
+        for (
+          const encode of [
+            Schema.encodeUnknownSync(codec),
+            SchemaBinary.encodeUnknownSync(schema, options),
+            SchemaBinary.encoder(schema, options).encode,
+            (value: unknown) => SchemaBinary.encodeManyUnknownSync(schema, options)([value])
+          ]
+        ) {
+          const error = schemaError(() => encode(value))
+          assert.include(error.message, "number")
+          assert.include(error.message, "[2]")
         }
       }
     })
@@ -845,6 +954,19 @@ describe("SchemaBinary", () => {
       assert.deepStrictEqual(roundtrip(schema, value), value)
     })
 
+    it("rejects truncated and unterminated field tags without reading the next frame", () => {
+      const schema = Schema.Struct({ flag: Schema.Boolean.pipe(SchemaBinary.fieldId(0xFFFFFFFF)) })
+      const decode = Schema.decodeUnknownSync(SchemaBinary.toCodec(schema))
+      const next = encode(schema, { flag: true }).slice()
+      for (let length = 1; length <= 5; length++) {
+        const frame = Uint8Array.from([length + 1, 0x20, ...new Array(length).fill(0x80)])
+        const expected = length < 5 ? /complete value/ : /uvarint/
+        assert.match(schemaError(() => decode(frame)).message, expected)
+        const parser = SchemaBinary.parser(schema)
+        assert.match(schemaError(() => parser.feedSync(concat(frame, next))).message, expected)
+      }
+    })
+
     it("validates the full fieldId range and ignores tuple annotations", () => {
       for (const id of [-1, Number.NaN, Number.POSITIVE_INFINITY, 0x1_0000_0000]) {
         assert.throws(() => SchemaBinary.fieldId(id), /integer in \[1, 4294967295\]/)
@@ -987,6 +1109,32 @@ describe("SchemaBinary", () => {
       const value = { z: 1, a: 2 }
       assert.deepStrictEqual(roundtrip(schema, value), value)
       assert.deepStrictEqual([...encode(schema, value)], [...encode(schema, { a: 2, z: 1 })])
+    })
+
+    it("preserves ordinary object properties when decoding wide structs", () => {
+      const fields = Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`f${i}`, Schema.Number]))
+      const schema = Schema.Struct({
+        ...fields,
+        ["__proto__"]: Schema.String,
+        constructor: Schema.String,
+        absent: Schema.optionalKey(Schema.String)
+      })
+      const value = {
+        ...Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`f${i}`, i])),
+        ["__proto__"]: "own",
+        constructor: "also own"
+      }
+      const frame = encode(schema, value).slice()
+      for (
+        const decoded of [
+          Schema.decodeUnknownSync(SchemaBinary.toCodec(schema))(frame),
+          SchemaBinary.parser(schema).feedSync(frame)[0]
+        ]
+      ) {
+        assert.strictEqual(Object.getPrototypeOf(decoded), Object.prototype)
+        assert.deepStrictEqual(Object.getOwnPropertyDescriptors(decoded), Object.getOwnPropertyDescriptors(value))
+        assert.isFalse(Object.hasOwn(decoded, "absent"))
+      }
     })
 
     it("round-trips __proto__ named fields without changing the prototype", () => {
