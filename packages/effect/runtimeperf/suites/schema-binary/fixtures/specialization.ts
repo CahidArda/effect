@@ -58,6 +58,22 @@ export const jitParent = () => {
   }
 }
 
+export const jitParentDecode = () => {
+  const codec = SchemaBinary.toCodec(Schema.Struct({ age: Schema.Number, name: Schema.String }))
+  const parent = Schema.Struct({ payload: codec })
+  SchemaJITCompiler.enable(parent.ast)
+  const encode = Schema.encodeUnknownSync(parent)
+  const decode = Schema.decodeUnknownSync(parent)
+  const expected = Array.from({ length: 16 }, (_, i) => ({ payload: { age: i + 42, name: `person-${i}` } }))
+  const inputs = expected.map((value) => ({ payload: encode(value).payload.slice() }))
+  inputs.forEach((input, i) => assert.deepStrictEqual(decode(input), expected[i]))
+  let index = 0
+  return {
+    run: () => decode(inputs[index++ & 15]),
+    validate: (value: unknown) => assert.deepStrictEqual(value, expected[(index - 1) & 15])
+  }
+}
+
 export const ordinaryFirstAfterBinary = () => {
   activate()
   const input = { age: 42, name: "person" }

@@ -3011,6 +3011,300 @@ describe("SchemaBinary", () => {
     })
   })
 
+  describe("compiled struct decoding", () => {
+    it.effect("matches ordinary results and complete issues for fields, frames, and parse options", () =>
+      Effect.gen(function*() {
+        const schema = Schema.Struct({
+          text: Schema.String.pipe(SchemaBinary.fieldId(9)),
+          checked: Schema.Number.check(Schema.isGreaterThan(0)).pipe(SchemaBinary.fieldId(1)),
+          converted: Schema.NumberFromString,
+          optional: Schema.optionalKey(Schema.String),
+          nested: Schema.Struct({ n: Schema.Int }),
+          items: Schema.Array(Schema.Int),
+          choice: Schema.Union([Schema.String, Schema.Number]),
+          bytes: Schema.Uint8Array
+        })
+        const wire = Schema.Struct({
+          ...schema.fields,
+          checked: Schema.Number.pipe(SchemaBinary.fieldId(1)),
+          converted: Schema.String,
+          nested: Schema.Struct({ n: Schema.Number }),
+          items: Schema.Array(Schema.Number)
+        })
+        const input = {
+          text: "hello",
+          checked: 1,
+          converted: "42",
+          nested: { n: 1 },
+          items: [1],
+          choice: "x",
+          bytes: Uint8Array.of(1, 2)
+        }
+        const encode = SchemaBinary.encodeUnknownSync(wire)
+        const frame = encode(input)
+        const inputs: Array<unknown> = [
+          frame,
+          encode({ ...input, optional: "present" }),
+          encode({ ...input, checked: -1 }),
+          encode({ ...input, converted: "wrong" }),
+          encode({ ...input, nested: { n: 1.5 } }),
+          encode({ ...input, items: [1.5] }),
+          ...Array.from({ length: frame.length }, (_, i) => frame.subarray(0, i)),
+          concat(frame, Uint8Array.of(0)),
+          null,
+          [],
+          "bytes",
+          InternalParser.missing
+        ]
+        for (const codec of [SchemaBinary.toCodec(schema), SchemaBinary.toCodecStrict(schema)]) {
+          const entry = CompilerRegistry.resolve(codec.ast)
+          assert.isDefined(entry.compiled)
+          const ordinary = Interpreter.compile(codec.ast, (child) => CompilerRegistry.resolve(child).parser)
+          for (const bytes of inputs) {
+            for (
+              const options of [{}, { reportInput: true }, { disableChecks: true }, { errors: "all" as const }, {
+                onExcessProperty: "error" as const
+              }, { concurrency: 2 }]
+            ) {
+              assert.deepStrictEqual(
+                yield* Effect.exit(entry.decodeEffect(bytes, options)),
+                yield* Effect.exit(ordinary(bytes, options))
+              )
+            }
+          }
+        }
+      }))
+
+    it("reads all bytes before callbacks and preserves schema order for callbacks and output", () => {
+      for (const ids of [[1, 2, 3], [1, 3, 2], [2, 1, 3], [2, 3, 1], [3, 1, 2], [3, 2, 1]]) {
+        const wire = Schema.Struct({
+          first: Schema.Number.pipe(SchemaBinary.fieldId(ids[0])),
+          second: Schema.Number.pipe(SchemaBinary.fieldId(ids[1])),
+          third: Schema.Number.pipe(SchemaBinary.fieldId(ids[2]))
+        })
+        const calls: Array<string> = []
+        const bytes = SchemaBinary.encodeUnknownSync(wire)({ first: 1, second: 2, third: 3 })
+        const plainDecode = Schema.decodeUnknownSync(SchemaBinary.toCodec(wire))
+        const plain = plainDecode(bytes)
+        assert.deepStrictEqual(Object.keys(plain), ["first", "second", "third"])
+        assert.notStrictEqual(plainDecode(bytes), plain)
+        const field = (name: string, schema: Schema.Number) =>
+          schema.pipe(Schema.decode({
+            decode: SchemaGetter.transform((n) => {
+              calls.push(name)
+              bytes.fill(0)
+              return n
+            }),
+            encode: SchemaGetter.passthrough()
+          }))
+        const codec = SchemaBinary.toCodec(Schema.Struct({
+          first: field("first", wire.fields.first),
+          second: field("second", wire.fields.second),
+          third: field("third", wire.fields.third)
+        }))
+        const value = Schema.decodeUnknownSync(codec)(bytes)
+        assert.deepStrictEqual(value, { first: 1, second: 2, third: 3 })
+        assert.deepStrictEqual(Object.keys(value), ["first", "second", "third"])
+        assert.deepStrictEqual(calls, ["first", "second", "third"])
+      }
+    })
+
+    it("rejects malformed frames before running any field callbacks", () => {
+      let calls = 0
+      const schema = Schema.Struct({
+        n: Schema.Number.pipe(Schema.decode({
+          decode: SchemaGetter.transform((n) => {
+            calls++
+            return n
+          }),
+          encode: SchemaGetter.passthrough()
+        }))
+      })
+      const codec = SchemaBinary.toCodec(schema)
+      const frame = Schema.encodeUnknownSync(codec)({ n: 1 })
+      const decode = Schema.decodeUnknownSync(codec)
+      for (let i = 0; i < frame.length; i++) assert.throws(() => decode(frame.subarray(0, i)))
+      assert.throws(() => decode(concat(frame, Uint8Array.of(0))))
+      assert.strictEqual(calls, 0)
+    })
+
+    it.effect("keeps asynchronous executions independent and retains the parsed prefix", () =>
+      Effect.gen(function*() {
+        let prefixCalls = 0
+        let count = 0
+        const schema = Schema.Struct({
+          prefix: Schema.Number.pipe(Schema.decode({
+            decode: SchemaGetter.transform((n) => {
+              prefixCalls++
+              return n
+            }),
+            encode: SchemaGetter.passthrough()
+          })),
+          n: Schema.Number.pipe(Schema.decode({
+            decode: SchemaGetter.transformEffect(() => Effect.promise(async () => ++count)),
+            encode: SchemaGetter.passthrough()
+          }))
+        })
+        const codec = SchemaBinary.toCodec(schema)
+        const bytes = Schema.encodeUnknownSync(codec)({ prefix: 1, n: 0 })
+        const program = SchemaParser.decodeUnknownEffect(codec)(bytes)
+        bytes.fill(0)
+        assert.strictEqual(prefixCalls, 1)
+        const first = yield* program
+        const second = yield* program
+        const concurrent = yield* Effect.all([program, program], { concurrency: "unbounded" })
+        assert.deepStrictEqual(first, { prefix: 1, n: 1 })
+        assert.deepStrictEqual(second, { prefix: 1, n: 2 })
+        assert.deepStrictEqual(concurrent.map((value) => value.n).sort(), [3, 4])
+        assert.notStrictEqual(first, second)
+        assert.strictEqual(prefixCalls, 1)
+      }))
+
+    it.effect("preserves suspended failures, defects and optional omission", () =>
+      Effect.gen(function*() {
+        const defect = new Error("decoder defect")
+        const field = Schema.Number.pipe(Schema.decode({
+          decode: SchemaGetter.transformEffect((n, options) =>
+            Effect.suspend(() =>
+              n === -2
+                ? Effect.die(defect)
+                : n < 0
+                ? Effect.fail(new SchemaIssue.InvalidValue({ expected: "positive" }, n, options))
+                : Effect.succeed(n)
+            )
+          ),
+          encode: SchemaGetter.passthrough()
+        }))
+        const schema = Schema.Struct({ prefix: Schema.String, n: field, optional: Schema.optionalKey(Schema.String) })
+        const codec = SchemaBinary.toCodec(schema)
+        const compiled = CompilerRegistry.resolve(codec.ast).decodeEffect
+        const ordinary = Interpreter.compile(codec.ast, (child) => CompilerRegistry.resolve(child).parser)
+        const encode = Schema.encodeUnknownSync(codec)
+        for (const n of [-2, -1, 1]) {
+          const bytes = encode({ prefix: "value", n })
+          for (const options of [{}, { reportInput: true }]) {
+            assert.deepStrictEqual(
+              yield* Effect.exit(compiled(bytes, options)),
+              yield* Effect.exit(ordinary(bytes, options))
+            )
+          }
+        }
+      }))
+
+    it("keeps registered children, JIT replacement, and projected validation", () => {
+      const field = Schema.Number.annotate({ title: "custom decoder" })
+      const codec = SchemaBinary.toCodec(Schema.Struct({ n: field }))
+      const original = CompilerRegistry.resolve(field.ast).parser
+      let calls = 0
+      CompilerRegistry.set(field.ast, {
+        decodeEffect(input, options) {
+          calls++
+          return original(input, options)
+        }
+      })
+      const frame = Schema.encodeUnknownSync(codec)({ n: 1 })
+      calls = 0
+      assert.deepStrictEqual(Schema.decodeUnknownSync(codec)(frame), { n: 1 })
+      assert.strictEqual(calls, 1)
+      assert.isFalse(Schema.is(codec)({ n: "wrong" }))
+      assert.throws(() => Schema.decodeUnknownSync(Schema.toType(codec))({ n: "wrong" }))
+      const entry = CompilerRegistry.resolve(codec.ast)
+      const parent = Schema.Struct({ payload: codec })
+      SchemaJITCompiler.enable(parent.ast)
+      assert.strictEqual(CompilerRegistry.resolve(codec.ast), entry)
+      assert.deepStrictEqual(Schema.decodeUnknownSync(parent)({ payload: frame }), { payload: { n: 1 } })
+      SchemaJITCompiler.enable(codec.ast)
+      assert.notStrictEqual(CompilerRegistry.resolve(codec.ast), entry)
+      assert.deepStrictEqual(Schema.decodeUnknownSync(codec)(frame), { n: 1 })
+    })
+
+    it.effect("retains the reported raw input across repeated suspended executions", () =>
+      Effect.gen(function*() {
+        const schema = Schema.Struct({
+          prefix: Schema.Number.pipe(Schema.decode({
+            decode: SchemaGetter.transformEffect((n) => Effect.suspend(() => Effect.succeed(n))),
+            encode: SchemaGetter.passthrough()
+          })),
+          n: Schema.Number.check(Schema.isGreaterThan(0))
+        })
+        const codec = SchemaBinary.toCodec(schema)
+        const bytes = SchemaBinary.encodeUnknownSync(Schema.Struct({ prefix: Schema.Number, n: Schema.Number }))({
+          prefix: 1,
+          n: -1
+        })
+        const ordinary = Interpreter.compile(codec.ast, (child) => CompilerRegistry.resolve(child).parser)
+        for (const parser of [CompilerRegistry.resolve(codec.ast).decodeEffect, ordinary]) {
+          const program = parser(bytes, { reportInput: true })
+          const first = yield* Effect.exit(program)
+          assert.isTrue(Exit.isFailure(first))
+          if (Exit.isFailure(first)) {
+            const issue = Option.getOrThrow(Cause.findErrorOption(first.cause))
+            assert.strictEqual(issue._tag, "Composite")
+            const input = issue.input as { prefix: number; n: number }
+            assert.deepStrictEqual(input, { prefix: 1, n: -1 })
+            input.n = 2
+            assert.deepStrictEqual(yield* program, { prefix: 1, n: 2 })
+          }
+        }
+      }))
+
+    it("materializes missing inherited getters installed by an earlier callback", () => {
+      const key = "__binary_decoder_optional__"
+      const schema = Schema.Struct({
+        first: Schema.Number.pipe(Schema.decode({
+          decode: SchemaGetter.transform((n) => {
+            // oxlint-disable-next-line no-extend-native -- exercise observable raw input; restored in finally
+            Object.defineProperty(Object.prototype, key, {
+              configurable: true,
+              get() {
+                this.next = 9
+                return 7
+              },
+              set(value) {
+                Object.defineProperty(this, key, { value, writable: true, enumerable: true, configurable: true })
+              }
+            })
+            return n
+          }),
+          encode: SchemaGetter.passthrough()
+        })),
+        [key]: Schema.optionalKey(Schema.Number),
+        next: Schema.Number
+      })
+      const codec = SchemaBinary.toCodec(schema)
+      const frame = Schema.encodeUnknownSync(codec)({ first: 1, next: 2 })
+      const ordinary = Interpreter.compile(codec.ast, (child) => CompilerRegistry.resolve(child).parser)
+      for (const parser of [CompilerRegistry.resolve(codec.ast).decodeEffect, ordinary]) {
+        try {
+          assert.deepStrictEqual(parser(frame, {}), Exit.succeed({ first: 1, [key]: 7, next: 9 }))
+        } finally {
+          Reflect.deleteProperty(Object.prototype, key)
+        }
+      }
+    })
+
+    it("retains ordinary reader assignments when a field has an inherited setter", () => {
+      const key = "__binary_decoder_setter__"
+      const codec = SchemaBinary.toCodec(Schema.Struct({ [key]: Schema.Number }))
+      const frame = Schema.encodeUnknownSync(codec)({ [key]: 1 })
+      const ordinary = Interpreter.compile(codec.ast, (child) => CompilerRegistry.resolve(child).parser)
+      // oxlint-disable-next-line no-extend-native -- exercise reader assignments; restored in finally
+      Object.defineProperty(Object.prototype, key, {
+        configurable: true,
+        set(value) {
+          Object.defineProperty(this, key, { value: value + 1, writable: true, enumerable: true, configurable: true })
+        }
+      })
+      try {
+        const compiled = CompilerRegistry.resolve(codec.ast).decodeEffect
+        assert.deepStrictEqual(compiled(frame, {}), ordinary(frame, {}))
+        assert.deepStrictEqual(Schema.decodeUnknownSync(codec)(frame), { [key]: 3 })
+      } finally {
+        Reflect.deleteProperty(Object.prototype, key)
+      }
+    })
+  })
+
   describe("compiled struct encoding", () => {
     it.effect("preserves NaN payload bits in retained fields and asynchronous continuations", () =>
       Effect.gen(function*() {
@@ -3046,6 +3340,8 @@ describe("SchemaBinary", () => {
             const program = encode(input)
             assert.deepStrictEqual(yield* program, expected)
             assert.deepStrictEqual(yield* program, expected)
+            const decoded = yield* SchemaParser.decodeUnknownEffect(SchemaBinary.toCodec(schema))(expected)
+            assert.deepStrictEqual(reference(decoded), expected)
           }
         }
       }))

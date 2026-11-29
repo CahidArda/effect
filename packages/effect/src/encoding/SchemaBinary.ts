@@ -162,7 +162,196 @@ function assembleCodec<S extends Schema.Constraint>(
     Schema.decodeTo(target, makeTransformation(layout, mode))
   ) as unknown as toCodec<S>
   installStructEncoder(codec.ast, target.ast, layout, mode)
+  installStructDecoder(codec.ast, target.ast, layout, mode)
   return codec
+}
+
+// Read the entire frame into slots before running user code. The schema pass
+// builds the final object directly; a raw object is needed only for an issue.
+function installStructDecoder(codec: SchemaAST.AST, target: SchemaAST.AST, layout: Layout, mode: Mode): void {
+  if (
+    mode.positional || layout._ !== "struct" || target._tag !== "Objects" ||
+    target.encoding || target.checks || target.encodingChecks || target.context ||
+    target.indexSignatures.length || target.propertySignatures.length === 0
+  ) return
+  const ast = codec as SchemaAST.Objects
+  CompilerRegistry.set(ast, {
+    get decodeEffect(): SchemaParser.Parser {
+      let fallback: SchemaParser.Parser | undefined
+      const ordinary: SchemaParser.Parser = (input, options) =>
+        (fallback ??= Interpreter.compile(
+          ast,
+          (child) => CompilerRegistry.lazyParser(CompilerRegistry.resolve, child, "parser")
+        ))(input, options)
+      const source = ast.encoding![0].to
+      if (
+        CompilerRegistry.resolve(target).compiled !== undefined ||
+        CompilerRegistry.resolve(source).compiled !== undefined ||
+        ast.propertySignatures.some(({ type }) => CompilerRegistry.resolve(type).compiled !== undefined)
+      ) return ordinary
+      const parseSource = CompilerRegistry.resolve(source).parser
+      const wireIndexes = new Map(layout.fields.map((field) => [field.name, field.index]))
+      const fields = ast.propertySignatures.map(({ name, type }) => ({
+        name,
+        type,
+        ownOnly: SchemaAST.requiresOwnProperty(name),
+        index: wireIndexes.get(String(name))!,
+        kind: !type.encoding && !type.checks
+          ? type._tag === "String"
+            ? "string"
+            : type._tag === "Number"
+            ? "number"
+            : type._tag === "Boolean"
+            ? "boolean"
+            : undefined
+          : undefined,
+        parser: CompilerRegistry.lazyParser(CompilerRegistry.resolve, type, "parser")
+      }))
+      type Decoded = {
+        readonly values: Array<unknown>
+        readonly order: ReadonlyArray<Field>
+        input?: Record<PropertyKey, unknown>
+      }
+      const materialize = (decoded: Decoded) => {
+        if (decoded.input !== undefined) return decoded.input
+        const input: Record<PropertyKey, unknown> = {}
+        for (const field of decoded.order) {
+          const value = decoded.values[field.index]
+          if (value !== InternalParser.missing) {
+            // These properties were read before callbacks could install setters.
+            Object.defineProperty(input, field.name, { value, writable: true, enumerable: true, configurable: true })
+          }
+        }
+        return decoded.input = input
+      }
+      const accept = (
+        decoded: Decoded,
+        options: SchemaAST.ParseOptions,
+        out: Record<string, unknown>,
+        index: number,
+        original: unknown,
+        exit: Exit.Exit<unknown, SchemaIssue.Issue>
+      ) => {
+        const field = fields[index]
+        if (exit._tag === "Success") {
+          const value = InternalParser.isSameExit(exit) ?
+            original :
+            (exit as InternalParser.Success<unknown>)[InternalParser.args]
+          if (value !== InternalParser.missing) {
+            assignProperty(out, field.name, value)
+            return
+          }
+          if (SchemaAST.isOptional(field.type)) return
+        }
+        return SchemaAST.stepProperty(
+          {
+            ast,
+            get input() {
+              return materialize(decoded)
+            },
+            options,
+            out,
+            issues: undefined
+          },
+          field,
+          exit
+        )
+      }
+      const resume = (
+        decoded: Decoded,
+        options: SchemaAST.ParseOptions,
+        prefix: Record<string, unknown>,
+        index: number,
+        original: unknown,
+        pending: Effect.Effect<unknown, SchemaIssue.Issue, unknown>
+      ) =>
+        Effect.flatMap(Effect.exit(pending), (exit) => {
+          const out = { ...prefix }
+          return accept(decoded, options, out, index, original, exit) ?? loop(decoded, options, out, index + 1)
+        })
+      const loop = (
+        decoded: Decoded,
+        options: SchemaAST.ParseOptions,
+        out: Record<string, unknown>,
+        start: number
+      ): Effect.Effect<unknown, SchemaIssue.Issue, unknown> => {
+        try {
+          for (let i = start; i < fields.length; i++) {
+            const field = fields[i]
+            let value = decoded.values[field.index]
+            // Missing properties can inherit a getter. It must receive the real
+            // raw object, and any mutations it makes affect subsequent fields.
+            if (value === InternalParser.missing && !field.ownOnly && field.name in Object.prototype) {
+              materialize(decoded)
+            }
+            const input = decoded.input
+            if (input !== undefined) {
+              value = (field.ownOnly ? Object.hasOwn(input, field.name) : field.name in input)
+                ? input[field.name]
+                : InternalParser.missing
+            }
+            if (typeof value === field.kind) {
+              assignProperty(out, field.name, value)
+              continue
+            }
+            const result = field.parser(value, options)
+            if (!effectIsExit(result)) return resume(decoded, options, out, i, value, result)
+            const failure = accept(decoded, options, out, i, value, result)
+            if (failure) return failure
+          }
+          return Effect.succeed(out)
+        } catch (error) {
+          return Effect.die(error)
+        }
+      }
+      const hasOptional = layout.fields.some((field) => field.optional)
+      // For required plain scalars, wire validation proves the field schema.
+      // Prepare keys in schema order and let the reader fill a fresh final object.
+      const direct = fields.every((field) => field.kind !== undefined && !SchemaAST.isOptional(field.type))
+      const template = direct ? Object.fromEntries(fields.map((field) => [field.name, undefined])) : undefined
+      const decode = (bytes: unknown, original: unknown, options: SchemaAST.ParseOptions) => {
+        if (bytes === InternalParser.missing) return InternalParser.missingExit
+        try {
+          if (direct) {
+            const out = { ...template }
+            decodeOneShot(layout, bytes as Uint8Array, options, mode, out)
+            return Effect.succeed(out)
+          }
+          const values = new Array<unknown>(fields.length).fill(InternalParser.missing)
+          // Preserve wire insertion order whenever the raw object can be observed.
+          const order: Array<Field> | undefined = options.reportInput || hasOptional ? [] : undefined
+          decodeOneShot(layout, bytes as Uint8Array, options, mode, values, order)
+          return loop({ values, order: order ?? layout.fields }, options, {}, 0)
+        } catch (error) {
+          return error instanceof IssueError
+            ? Effect.fail(new SchemaIssue.Encoding(ast, error.issue, original, options))
+            : Effect.die(error)
+        }
+      }
+      return (input, options) => {
+        if (options.errors === "all" || options.onExcessProperty !== undefined || options.concurrency !== undefined) {
+          return ordinary(input, options)
+        }
+        // The ordinary reader's assignments may invoke inherited setters.
+        if (fields.some((field) => field.name in Object.prototype)) return ordinary(input, options)
+        if (input === InternalParser.missing) return InternalParser.missingExit
+        const sourceResult = parseSource(input, options)
+        if (effectIsExit(sourceResult) && sourceResult._tag === "Success") {
+          return decode(
+            InternalParser.isSameExit(sourceResult) ?
+              input :
+              (sourceResult as InternalParser.Success<unknown>)[InternalParser.args],
+            input,
+            options
+          )
+        }
+        return Effect.flatMapEager(
+          Interpreter.wrapEncoding(ast, input, options, sourceResult),
+          (bytes) => decode(bytes, input, options)
+        )
+      }
+    }
+  })
 }
 
 // Keep schema execution order independent of wire order. Child parsers retain
@@ -4860,14 +5049,20 @@ function decodeFieldPayload(layout: Layout, wireMask: number, kind: number, r: R
   return value
 }
 
-function decodeStruct(layout: StructLayout, r: Reader): unknown {
+function decodeStruct(
+  layout: StructLayout,
+  r: Reader,
+  output?: Record<string, unknown> | Array<unknown>,
+  order?: Array<Field>
+): unknown {
   // Only a run field with index signatures hands over an intern table.
   let keys: Array<unknown> | undefined
   if (layout.extra.length > 0) {
     keys = r.intern
     r.intern = undefined
   }
-  const out: Record<string, unknown> = {}
+  const slots = Array.isArray(output) ? output : undefined
+  const out = (output ?? {}) as Record<string, unknown>
   // Use bitmasks for common structs and allocate sets only when needed.
   let seenMask = 0
   let presentMask = 0
@@ -4922,7 +5117,11 @@ function decodeStruct(layout: StructLayout, r: Reader): unknown {
     const value = decodeFieldPayload(field.layout, field.wireMask, kind, r)
     issuePathLen--
     if (value !== ABSENT) {
-      assignProperty(out, field.name, value)
+      if (slots === undefined) assignProperty(out, field.name, value)
+      else {
+        slots[index] = value
+        order?.push(field)
+      }
       if (index < 32) presentMask |= 1 << index
       else (presentWide ??= new Set()).add(index)
     }
@@ -5553,7 +5752,13 @@ function decodeValueUnchecked(layout: Layout, r: Reader): unknown {
   }
 }
 
-function decodeFrameBody(layout: Layout, r: Reader, mode: Mode): unknown {
+function decodeFrameBody(
+  layout: Layout,
+  r: Reader,
+  mode: Mode,
+  output?: Record<string, unknown> | Array<unknown>,
+  order?: Array<Field>
+): unknown {
   const envelope = r.byte()
   if (envelope !== mode.envelope) invalid(mode.expectedEnvelope, envelope, r.options)
   if (mode.positional) {
@@ -5566,7 +5771,7 @@ function decodeFrameBody(layout: Layout, r: Reader, mode: Mode): unknown {
     }
     r.pos = pos + 8
   }
-  const value = decodeChecked(layout, r)
+  const value = output === undefined ? decodeChecked(layout, r) : decodeStruct(layout as StructLayout, r, output, order)
   if (value === ABSENT) throw issueError(new SchemaIssue.MissingKey(undefined))
   return value
 }
@@ -5578,7 +5783,9 @@ function decodeOneShot(
   layout: Layout,
   bytes: Uint8Array,
   options: SchemaAST.ParseOptions,
-  mode: Mode
+  mode: Mode,
+  output?: Record<string, unknown> | Array<unknown>,
+  order?: Array<Field>
 ): unknown {
   const r = pooledReader ?? new Reader()
   const pooled = r === pooledReader
@@ -5592,7 +5799,7 @@ function decodeOneShot(
     const n = r.uvarint()
     if (n === 0) invalid("nonzero frame length", undefined, options)
     const saved = r.enter(n)
-    const value = decodeFrameBody(layout, r, mode)
+    const value = decodeFrameBody(layout, r, mode, output, order)
     r.exit(saved)
     if (r.pos !== bytes.length) invalid("no leftover bytes", undefined, options)
     return value

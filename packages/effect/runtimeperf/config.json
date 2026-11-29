@@ -66,6 +66,13 @@
               "scenario": "binary-aot-parent-encode",
               "operation": "encode",
               "size": 2
+            },
+            {
+              "name": "aot-parent-decode",
+              "export": "aotParentDecode",
+              "scenario": "binary-aot-parent-decode",
+              "operation": "decode",
+              "size": 2
             }
           ]
         },
@@ -110,6 +117,13 @@
               "export": "jitParent",
               "scenario": "binary-jit-parent-encode",
               "operation": "encode",
+              "size": 2
+            },
+            {
+              "name": "jit-parent-decode",
+              "export": "jitParentDecode",
+              "scenario": "binary-jit-parent-decode",
+              "operation": "decode",
               "size": 2
             }
           ]

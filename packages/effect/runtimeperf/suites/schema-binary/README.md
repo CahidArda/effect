@@ -44,7 +44,7 @@ inputs to measure the required validation pass.
 
 The specialization controls activate a plain binary codec before
 measuring ordinary schema parsing and whole-object-check fallback. They also measure
-encoding through JIT and AOT parent schemas. The AOT fixture generates its module
+encoding and decoding through JIT and AOT parent schemas. The AOT fixture generates its module
 in a separate process before installation, outside the measured operation.
 The setup group separates ordinary first parsing after activation from creating
 a fresh small binary codec without parsing a value.
